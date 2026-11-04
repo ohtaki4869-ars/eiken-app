@@ -23,11 +23,20 @@ const FAILURE_MARKER_TTL_SEC = Number(process.env.FAILURE_MARKER_TTL_SEC) > 0
 const FAILURE_LOG_TTL_SEC = 60 * 60 * 24 * 7;
 const FAILURE_LOG_MAX_ENTRIES = 20;
 
+// v5.18: 生成中の目印（generating:{日付}）。同じ日の生成が2本並行して走らないようにする。
+// maxDuration（300秒）で関数が打ち切られて目印を消せなかった場合も、この有効期限で自然に消える。
+const GENERATION_LOCK_TTL_SEC = 300;
+
+// v5.18: 生成のきっかけ。cron は ?cron=true（当日分が保存済みなら何もしない）、
+// 再生成ボタンは ?refresh=true（必ず作り直す）、画面を開いたときはクエリなし
+type GenerationTrigger = 'cron' | 'refresh' | 'access';
+
 interface FailureLogEntry {
   at: string;
   kind: 'timeout' | 'error';
   error: string;
   forceRefresh: boolean;
+  trigger: GenerationTrigger;
   // 失敗した時点でまだ終わっていなかったステップ（タイムアウト時にどちらが原因かを判別するため）
   stage: string;
   generationElapsedMs: number;
@@ -44,8 +53,11 @@ interface GenerationLogEntry {
   at: string;
   date: string;
   format: string;
-  result: 'success' | 'timeout' | 'error';
+  // v5.18: skipped = 生成しなかった（cronで当日分が保存済み、または別の生成が実行中）。理由はnoteに入る
+  result: 'success' | 'timeout' | 'error' | 'skipped';
   forceRefresh: boolean;
+  trigger: GenerationTrigger;
+  note?: string;
   generationElapsedMs: number;
   readingInitialMs: number | null;
   // 読解の最初の呼び出し（初回生成）の値。呼び出しが終わらなかった場合はnull
@@ -256,6 +268,62 @@ async function setFailureMarker(dateKey: string) {
   }
 }
 
+// v5.18: 生成中の目印を置く（SET NX）。取れた場合は目印の中身（消すときの照合用）を、
+// 別の生成が実行中で取れなかった場合はnullを返す。KVが使えない・読めない場合は抑制しない（従来通り生成する）
+async function acquireGenerationLock(dateKey: string): Promise<string | null> {
+  const token = `${new Date().toISOString()}-${Math.random().toString(36).slice(2, 10)}`;
+  try {
+    const kv = await getKV();
+    if (kv) {
+      const ok = await kv.set(`generating:${dateKey}`, token, { nx: true, ex: GENERATION_LOCK_TTL_SEC });
+      return ok === null ? null : token;
+    }
+    const fs = await import('fs');
+    const path = await import('path');
+    const dir = path.join(process.cwd(), '.cache');
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const lockFile = path.join(dir, `generating-${dateKey}.json`);
+    const body = JSON.stringify({ token, expiresAt: Date.now() + GENERATION_LOCK_TTL_SEC * 1000 });
+    try {
+      fs.writeFileSync(lockFile, body, { flag: 'wx' });
+      return token;
+    } catch {
+      // 既にある: 期限切れなら置き換える
+      if (JSON.parse(fs.readFileSync(lockFile, 'utf-8')).expiresAt > Date.now()) return null;
+      fs.writeFileSync(lockFile, body);
+      return token;
+    }
+  } catch (e) {
+    console.warn('[acquireGenerationLock] failed (continuing without lock):', e);
+    return token;
+  }
+}
+
+// 自分が置いた目印だけを消す（有効期限切れの後に別の生成が置いた目印を消さないため）
+async function releaseGenerationLock(dateKey: string, token: string) {
+  try {
+    const kv = await getKV();
+    if (kv) {
+      if ((await kv.get<string>(`generating:${dateKey}`)) === token) await kv.del(`generating:${dateKey}`);
+      return;
+    }
+    const fs = await import('fs');
+    const path = await import('path');
+    const lockFile = path.join(process.cwd(), '.cache', `generating-${dateKey}.json`);
+    if (fs.existsSync(lockFile) && JSON.parse(fs.readFileSync(lockFile, 'utf-8')).token === token) fs.unlinkSync(lockFile);
+  } catch (e) {
+    console.warn('[releaseGenerationLock] failed:', e);
+  }
+}
+
+// v5.18: 保存済みの分が「その日の生成に成功したもの」か。questions:{日付} には成功時しか書き込まないが、
+// 過去分フォールバックの印（isFallback）や別の日の生成日時を持つものは当日分とみなさない
+function isGeneratedFor(data: GeneratedQuestions, dateKey: string): boolean {
+  if (data.isFallback) return false;
+  if (!data.generatedAt) return false;
+  return getJSTDateKey(new Date(data.generatedAt)) === dateKey;
+}
+
 // 書き込みに失敗しても生成結果の返却は止めない（警告ログのみ）
 async function appendGenerationLog(dateKey: string, entry: GenerationLogEntry) {
   try {
@@ -280,7 +348,7 @@ async function appendGenerationLog(dateKey: string, entry: GenerationLogEntry) {
 
 function buildGenerationLogEntry(
   dateKey: string, format: string, result: GenerationLogEntry['result'], forceRefresh: boolean,
-  generationElapsedMs: number, timings: GenerationTimings
+  trigger: GenerationTrigger, generationElapsedMs: number, timings: GenerationTimings, note?: string
 ): GenerationLogEntry {
   const calls = timings.reading?.calls ?? [];
   const initial = calls.find(c => c.kind === 'initial');
@@ -290,6 +358,8 @@ function buildGenerationLogEntry(
     format,
     result,
     forceRefresh,
+    trigger,
+    ...(note ? { note } : {}),
     generationElapsedMs,
     readingInitialMs: timings.readingInitialMs ?? null,
     readingOutputTokens: initial?.outputTokens ?? null,
@@ -334,17 +404,48 @@ function fallbackResponse(fallback: { date: string; data: GeneratedQuestions }) 
   });
 }
 
+// v5.18: 生成しなかった場合の応答。当日分があればそれを、なければ過去分を返す
+async function cachedOrFallbackResponse(todayKey: string, reason: string) {
+  const cached = await loadQuestions(todayKey);
+  if (cached) return NextResponse.json(cached);
+  const fallback = await findFallbackQuestions(todayKey);
+  if (fallback) {
+    console.warn(`[generate] ${reason}; falling back to ${fallback.date}`);
+    return fallbackResponse(fallback);
+  }
+  return NextResponse.json({ error: `${reason}; no past questions are available.` }, { status: 503 });
+}
+
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
-  const forceRefresh = searchParams.get('refresh') === 'true';
+  // v5.18: cronは ?cron=true。当日分が成功した生成として保存済みなら何もしない（夜中に画面を開いて
+  // 生成された分を8時に上書きしないため）。?refresh=true（再生成ボタン）は従来どおり必ず作り直す
+  const isCron = searchParams.get('cron') === 'true';
+  const forceRefresh = !isCron && searchParams.get('refresh') === 'true';
+  const trigger: GenerationTrigger = isCron ? 'cron' : forceRefresh ? 'refresh' : 'access';
   const todayKey = getJSTDateKey();
+  const format = getTodayFormat();
 
-  if (!forceRefresh) {
+  // cronで当日分が保存済みの場合。何もしなかったことをgeneration_logに残す
+  const skipCronIfGenerated = async () => {
+    const cached = await loadQuestions(todayKey);
+    if (!cached || !isGeneratedFor(cached, todayKey)) return null;
+    console.log(`[generate] cron: ${todayKey} is already generated (${cached.generatedAt}); skipping`);
+    await appendGenerationLog(todayKey, buildGenerationLogEntry(
+      todayKey, format, 'skipped', false, trigger, 0, {}, `cron: 当日分が保存済み（generatedAt=${cached.generatedAt}）のため何もしなかった`
+    ));
+    return NextResponse.json(cached);
+  };
+
+  if (isCron) {
+    const skipped = await skipCronIfGenerated();
+    if (skipped) return skipped;
+  } else if (!forceRefresh) {
     const cached = await loadQuestions(todayKey);
     if (cached) return NextResponse.json(cached);
 
     // v5.16: 直近で生成に失敗していれば、再生成（数分・API課金あり）を試みず過去分を即返す。
-    // forceRefresh（cronの?refresh=true・画面の再生成ボタン）は明示的な再試行要求なのでマーカーを無視する。
+    // cron・再生成ボタン（?refresh=true）は明示的な再試行要求なのでマーカーを無視する。
     // 特にcronは1日1回の定期生成で、0時〜8時のアクセスで失敗マーカーが立っていても抑制されてはいけない。
     if (await hasFailureMarker(todayKey)) {
       const fallback = await findFallbackQuestions(todayKey);
@@ -359,8 +460,36 @@ export async function GET(request: Request) {
     }
   }
 
-  // force refresh 時は古いアノテーションキャッシュを削除して不整合を防ぐ
-  if (forceRefresh) {
+  // v5.18: 同じ日の生成を2本並行して走らせない。別の生成が実行中なら、保存済みの分か過去分を返す
+  const lockToken = await acquireGenerationLock(todayKey);
+  if (lockToken === null) {
+    console.warn(`[generate] another generation for ${todayKey} is in progress; not starting a second one (trigger=${trigger})`);
+    await appendGenerationLog(todayKey, buildGenerationLogEntry(
+      todayKey, format, 'skipped', forceRefresh, trigger, 0, {}, '別の生成が実行中（generating目印あり）のため生成しなかった'
+    ));
+    return cachedOrFallbackResponse(todayKey, 'Another generation is in progress');
+  }
+
+  try {
+    // 目印を取るまでの間に別の生成が終わって保存していた場合は、作り直さない（再生成ボタンを除く）
+    if (isCron) {
+      const skipped = await skipCronIfGenerated();
+      if (skipped) return skipped;
+    } else if (!forceRefresh) {
+      const cached = await loadQuestions(todayKey);
+      if (cached) return NextResponse.json(cached);
+    }
+    return await generateAndRespond(todayKey, format, forceRefresh, isCron, trigger);
+  } finally {
+    await releaseGenerationLock(todayKey, lockToken);
+  }
+}
+
+async function generateAndRespond(
+  todayKey: string, format: ReturnType<typeof getTodayFormat>, forceRefresh: boolean, isCron: boolean, trigger: GenerationTrigger
+) {
+  // 作り直す時（再生成ボタン・cron）は古いアノテーションキャッシュを削除して不整合を防ぐ
+  if (forceRefresh || isCron) {
     try {
       const kv = await getKV();
       if (kv) await kv.del(`annotations:${todayKey}`);
@@ -369,10 +498,9 @@ export async function GET(request: Request) {
 
   const timings: GenerationTimings = {};
   let generationStart: number | null = null;
-  const format = getTodayFormat();
   try {
     const article = await fetchNewsArticle();
-    const attempt = forceRefresh ? await getAndIncrementRefreshAttempt(todayKey) : 0;
+    const attempt = forceRefresh || isCron ? await getAndIncrementRefreshAttempt(todayKey) : 0;
     const recentlyUsedWords = await getRecentlyUsedWords();
     generationStart = Date.now();
     const questions = await withTimeout(
@@ -380,7 +508,7 @@ export async function GET(request: Request) {
       SOFT_TIMEOUT_MS
     );
     await saveQuestions(todayKey, questions);
-    await appendGenerationLog(todayKey, buildGenerationLogEntry(todayKey, format, 'success', forceRefresh, Date.now() - generationStart, timings));
+    await appendGenerationLog(todayKey, buildGenerationLogEntry(todayKey, format, 'success', forceRefresh, trigger, Date.now() - generationStart, timings));
     return NextResponse.json(questions);
   } catch (e) {
     const isTimeout = e instanceof GenerationTimeoutError;
@@ -406,13 +534,14 @@ export async function GET(request: Request) {
       kind: isTimeout ? 'timeout' : 'error',
       error: String(e).slice(0, 500),
       forceRefresh,
+      trigger,
       stage,
       generationElapsedMs,
       vocabInitialMs: timings.vocabInitialMs ?? null,
       readingInitialMs: timings.readingInitialMs ?? null,
     });
     if (generationStart !== null) {
-      await appendGenerationLog(todayKey, buildGenerationLogEntry(todayKey, format, isTimeout ? 'timeout' : 'error', forceRefresh, generationElapsedMs, timings));
+      await appendGenerationLog(todayKey, buildGenerationLogEntry(todayKey, format, isTimeout ? 'timeout' : 'error', forceRefresh, trigger, generationElapsedMs, timings));
     }
 
     // 生成失敗時は当日分のキャッシュがあればそれを返す
