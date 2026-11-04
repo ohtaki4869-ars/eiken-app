@@ -1,5 +1,6 @@
 // 読解選択肢の偏りを測る機械チェック（v5.17）。
-// どれも警告ログを出すだけで、再生成・修正には使わない（1週間ほどの集計を見てからリトライ対象にするか判断する）。
+// 基本は警告ログを出すだけで、再生成・修正には使わない。
+// 例外は planBalanceRepairs（v5.20）で、内容一致の極端化と控えめな表現の配分を設問単位の修正の対象にする。
 // 例外は findSharedRuns で、既存のハードエラー checkCorrectChoiceCopiesPassage（lib/claude.ts）も使う。
 // claude.ts（サーバー専用SDKを含む）から読み込まれ、単体でも実行できるよう実行時importを持たない。
 import type { ReadingFormat, ReadingQuestion } from './claude';
@@ -110,6 +111,29 @@ export function findExtremeWords(text: string): string[] {
   return (text.match(EXTREME_WORDS_PATTERN) ?? []).map(m => m.toLowerCase().replace(/\s+/g, ' '));
 }
 
+// v5.20: 断定語。正解が控えめで誤答だけが断定的だと、言い方で誤答を切れてしまう。上限は極端な語との合計で数える
+export const ASSERTIVE_WORDS = [
+  'already', 'prove', 'proves', 'proven', 'confirm', 'confirms', 'confirmed',
+  'single-handedly', 'merely', 'determined that', 'definitively',
+] as const;
+
+const wordsPattern = (words: readonly string[]) =>
+  new RegExp(`\\b(?:${[...words].sort((a, b) => b.length - a.length).map(w => w.replace(' ', '\\s+')).join('|')})\\b`, 'gi');
+const ASSERTIVE_WORDS_PATTERN = wordsPattern(ASSERTIVE_WORDS);
+// 両方の一覧にある語（definitively）を二重に数えないよう、1つの正規表現にまとめる
+const OVERSTATED_WORDS_PATTERN = wordsPattern([...new Set<string>([...EXTREME_WORDS, ...ASSERTIVE_WORDS])]);
+
+const matchedWords = (text: string, pattern: RegExp) => (text.match(pattern) ?? []).map(m => m.toLowerCase().replace(/\s+/g, ' '));
+
+export function findAssertiveWords(text: string): string[] {
+  return matchedWords(text, ASSERTIVE_WORDS_PATTERN);
+}
+
+// 極端化の判定に使う語（極端な語と断定語の合計）
+export function findOverstatedWords(text: string): string[] {
+  return matchedWords(text, OVERSTATED_WORDS_PATTERN);
+}
+
 // 「X is what (first/originally) caused/led/prompted/made Y」型。間に副詞が3語まで入ってよい
 export const IS_WHAT_CAUSED_PATTERN =
   /\b(?:is|are|was|were)\s+what\b(?:\s+[a-z]+){0,3}?\s+(?:caused?|causes|led|leads?|prompted|prompts?|made|makes?|drove|drives?|triggered|triggers?|compelled|forced|sparked)\b/i;
@@ -141,6 +165,83 @@ export function countHedgeDistribution(questions: ReadingQuestion[]): { correct:
 // ===== チェック本体 =====
 
 // 空所補充の誤答の型（lib/claude.ts の FillInBlankDistractorType と同じ値）。opposite・off_topicは1セット最大1つ
+// ===== v5.20: 内容一致の偏りを設問単位の修正で直す計画 =====
+
+export const BALANCE_REPAIR_MAX_QUESTIONS = 2;
+
+export interface BalanceRepairTarget {
+  allowedOverstated?: number; // この設問の誤答で使ってよい極端な語・断定語の回数
+  needsHedge?: boolean;       // この設問の誤答に控えめな表現を入れる
+}
+
+export interface BalancePlan {
+  overstatedTotal: number;
+  hedges: { correct: number; wrong: number; warn: boolean };
+  targets: Map<number, BalanceRepairTarget>; // キーは設問番号（1始まり）
+}
+
+const wrongChoiceTexts = (q: ReadingQuestion) =>
+  CHOICE_KEYS.filter(k => k !== q.answer).map(k => q.choices[k] ?? '');
+
+export function countOverstatedInWrongChoices(q: ReadingQuestion): string[] {
+  return wrongChoiceTexts(q).flatMap(findOverstatedWords);
+}
+
+export function wrongChoicesHaveHedge(q: ReadingQuestion): boolean {
+  return wrongChoiceTexts(q).some(t => countHedges(t) > 0);
+}
+
+// 極端化が上限を超えていれば、語の多い設問から順に、超過分がなくなるまで（最大2問）を修正の対象にする。
+// 控えめな表現の配分の警告があれば、対象の設問のうち最初の1問に修正を足す（対象が無ければ設問1を対象にする）
+export function planBalanceRepairs(questions: ReadingQuestion[]): BalancePlan {
+  const counts = questions.map(q => countOverstatedInWrongChoices(q).length);
+  const overstatedTotal = counts.reduce((a, b) => a + b, 0);
+  const hedges = countHedgeDistribution(questions);
+  const targets = new Map<number, BalanceRepairTarget>();
+
+  let excess = overstatedTotal - EXTREME_WORDS_PER_SET_LIMIT;
+  const byCount = counts.map((count, i) => ({ num: i + 1, count })).sort((a, b) => b.count - a.count || a.num - b.num);
+  const picked = byCount.filter(({ count }) => {
+    if (excess <= 0 || count === 0) return false;
+    excess -= count;
+    return true;
+  }).slice(0, BALANCE_REPAIR_MAX_QUESTIONS);
+  // 対象外の設問で使っている分を差し引いた残りを、語の多い設問から割り当てる
+  let remaining = Math.max(0, EXTREME_WORDS_PER_SET_LIMIT - (overstatedTotal - picked.reduce((a, t) => a + t.count, 0)));
+  for (const { num, count } of picked) {
+    const allowedOverstated = Math.min(count, remaining);
+    remaining -= allowedOverstated;
+    targets.set(num, { allowedOverstated });
+  }
+
+  if (hedges.warn) {
+    const num = picked[0]?.num ?? 1;
+    targets.set(num, { ...targets.get(num), needsHedge: true });
+  }
+  return { overstatedTotal, hedges, targets };
+}
+
+// ===== v5.20: 話の展開を問う空所（discourse）の種類 =====
+
+export const DISCOURSE_TYPES = ['contrast', 'similarity', 'concession', 'escalation', 'consequence'] as const;
+
+export function isDiscourseType(value: unknown): boolean {
+  return (DISCOURSE_TYPES as readonly unknown[]).includes(value);
+}
+
+// escalation以外の日は、この語を3問すべての選択肢で使わない（「extend beyond / remain confined to」の型を避ける）
+export const DISCOURSE_RESTRICTED_WORDS = ['beyond', 'confined', 'solely'] as const;
+const DISCOURSE_RESTRICTED_PATTERN = wordsPattern(DISCOURSE_RESTRICTED_WORDS);
+
+export function findDiscourseRestrictedWords(text: string): string[] {
+  return matchedWords(text, DISCOURSE_RESTRICTED_PATTERN);
+}
+
+// 空所の表記を「( N )」にそろえる（モデルが「(1)」で返す日があるため）
+export function normalizeBlankMarkers(passage: string): string {
+  return passage.replace(/\(\s*([1-3])\s*\)/g, '( $1 )');
+}
+
 export const FIB_DISTRACTOR_TYPES = ['unsupported', 'contradicts_later', 'relation_error', 'opposite', 'off_topic'] as const;
 export const FIB_LIMITED_DISTRACTOR_TYPES = ['opposite', 'off_topic'] as const;
 export const FIB_LIMITED_DISTRACTOR_PER_SET_LIMIT = 1;
@@ -164,6 +265,7 @@ function wrongChoices(q: ReadingQuestion): string[] {
 function checkContent(passage: string, questions: ReadingQuestion[]): ReadingCheckRecord[] {
   const records: ReadingCheckRecord[] = [];
   let extremeTotal = 0;
+  let overstatedTotal = 0;
   let isWhatTotal = 0;
 
   questions.forEach((q, i) => {
@@ -181,19 +283,24 @@ function checkContent(passage: string, questions: ReadingQuestion[]): ReadingChe
     extremeTotal += extremes.length;
     records.push({ question: num, check: 'wrong_extreme_words', value: extremes.length ? `${extremes.length} [${extremes.join(', ')}]` : 0, warn: false });
 
+    const assertives = wrongChoices(q).flatMap(findAssertiveWords);
+    records.push({ question: num, check: 'wrong_assertive_words', value: assertives.length ? `${assertives.length} [${assertives.join(', ')}]` : 0, warn: false });
+    overstatedTotal += countOverstatedInWrongChoices(q).length;
+
     const isWhat = wrongChoices(q).filter(t => IS_WHAT_CAUSED_PATTERN.test(t)).length;
     isWhatTotal += isWhat;
     records.push({ question: num, check: 'wrong_is_what_caused', value: isWhat, warn: false });
   });
 
   records.push({ question: 'set', check: 'wrong_extreme_words_total', value: extremeTotal, warn: extremeTotal > EXTREME_WORDS_PER_SET_LIMIT });
+  records.push({ question: 'set', check: 'wrong_overstated_total', value: overstatedTotal, warn: overstatedTotal > EXTREME_WORDS_PER_SET_LIMIT });
   records.push({ question: 'set', check: 'wrong_is_what_caused_total', value: isWhatTotal, warn: isWhatTotal > IS_WHAT_CAUSED_PER_SET_LIMIT });
   const hedges = countHedgeDistribution(questions);
   records.push({ question: 'set', check: 'hedge_distribution', value: `correct=${hedges.correct} wrong=${hedges.wrong}`, warn: hedges.warn });
   return records;
 }
 
-function checkFillInBlank(passage: string, questions: ReadingQuestion[]): ReadingCheckRecord[] {
+function checkFillInBlank(passage: string, questions: ReadingQuestion[], discourseType?: string): ReadingCheckRecord[] {
   const records: ReadingCheckRecord[] = [];
   const sentences = splitSentences(passage);
 
@@ -255,13 +362,23 @@ function checkFillInBlank(passage: string, questions: ReadingQuestion[]): Readin
 
   const discourseCount = questions.filter(q => q.blankType === 'discourse').length;
   records.push({ question: 'set', check: 'discourse_blank_count', value: discourseCount, warn: discourseCount === 0 });
+  const restricted = questions.flatMap(q => CHOICE_KEYS.flatMap(k => findDiscourseRestrictedWords(q.choices[k] ?? '')));
+  records.push({ question: 'set', check: 'discourse_type', value: discourseType ?? 'missing', warn: !isDiscourseType(discourseType) });
+  records.push({
+    question: 'set',
+    check: 'discourse_restricted_words',
+    value: restricted.length ? `${restricted.length} [${restricted.join(', ')}]` : 0,
+    warn: discourseType !== 'escalation' && restricted.length > 0,
+  });
   const multiEvidenceCount = questions.filter(q => Array.isArray(q.evidenceSentences) && q.evidenceSentences.length >= 2).length;
   records.push({ question: 'set', check: 'multi_sentence_evidence_count', value: multiEvidenceCount, warn: multiEvidenceCount === 0 });
   return records;
 }
 
-export function runReadingChoiceChecks(passage: string, questions: ReadingQuestion[], format: ReadingFormat): ReadingCheckRecord[] {
-  return format === 'content' ? checkContent(passage, questions) : checkFillInBlank(passage, questions);
+export function runReadingChoiceChecks(
+  passage: string, questions: ReadingQuestion[], format: ReadingFormat, discourseType?: string
+): ReadingCheckRecord[] {
+  return format === 'content' ? checkContent(passage, questions) : checkFillInBlank(passage, questions, discourseType);
 }
 
 // 1チェック1行。Vercelのログ検索で "[ReadingCheck]" と "warn=true" で絞り込める形式にする

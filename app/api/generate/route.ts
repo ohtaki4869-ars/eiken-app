@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { fetchNewsArticle } from '@/lib/rss';
-import { generateQuestions, getTodayFormat, GeneratedQuestions, GenerationTimings } from '@/lib/claude';
+import { generateQuestions, getTodayFormat, GeneratedQuestions, GenerationTimings, ReadingBalanceRecord } from '@/lib/claude';
+import { normalizeBlankMarkers } from '@/lib/readingChoiceChecks';
 
 export const maxDuration = 300;
 
@@ -85,6 +86,11 @@ interface GenerationLogEntry {
   // v5.19: 読解本文の語数。初回生成の時点と、修正・作り直しが終わった時点（そこまで進まなかった場合はnull）
   readingPassageWordCountInitial: number | null;
   readingPassageWordCountFinal: number | null;
+  // v5.20: 空所補充でモデルが選んだdiscourse型の種類と、直近で使ったため選ばせなかった種類。内容一致の日はnull
+  discourseType: string | null;
+  discourseTypesExcluded: string[] | null;
+  // v5.20: 内容一致の極端化・控えめな表現の配分の修正（対象の設問、前後の回数、行わなかった理由）。修正の理由はreadingRepairsのreasonsに入る
+  readingBalance: ReadingBalanceRecord | null;
   // 初回・本文全体の再生成それぞれの呼び出し
   readingCalls: { kind: 'initial' | 'retry'; outputTokens: number | null; stopReason: string | null; ms: number }[];
 }
@@ -194,17 +200,23 @@ async function findFallbackQuestions(
   return null;
 }
 
+// v5.20: 空所の表記を「( N )」にそろえて返す（保存済みの過去分に「(1)」の表記が残っているため）
+function normalizeSavedQuestions(data: GeneratedQuestions | null): GeneratedQuestions | null {
+  if (data?.readingFormat !== 'fill-in-blank') return data;
+  return { ...data, readingPassage: normalizeBlankMarkers(data.readingPassage) };
+}
+
 export async function loadQuestions(dateKey: string): Promise<GeneratedQuestions | null> {
   try {
     const kv = await getKV();
     if (kv) {
-      return await kv.get<GeneratedQuestions>(`questions:${dateKey}`);
+      return normalizeSavedQuestions(await kv.get<GeneratedQuestions>(`questions:${dateKey}`));
     }
     const fs = await import('fs');
     const path = await import('path');
     const cacheFile = path.join(process.cwd(), '.cache', `${dateKey}.json`);
     if (!fs.existsSync(cacheFile)) return null;
-    return JSON.parse(fs.readFileSync(cacheFile, 'utf-8'));
+    return normalizeSavedQuestions(JSON.parse(fs.readFileSync(cacheFile, 'utf-8')));
   } catch {
     return null;
   }
@@ -356,6 +368,33 @@ async function appendGenerationLog(dateKey: string, entry: GenerationLogEntry) {
   }
 }
 
+async function readGenerationLog(dateKey: string): Promise<GenerationLogEntry[]> {
+  const kv = await getKV();
+  if (kv) return (await kv.get<GenerationLogEntry[]>(`generation_log:${dateKey}`)) || [];
+  const fs = await import('fs');
+  const path = await import('path');
+  const logFile = path.join(process.cwd(), '.cache', `generation-log-${dateKey}.json`);
+  return fs.existsSync(logFile) ? JSON.parse(fs.readFileSync(logFile, 'utf-8')) : [];
+}
+
+// v5.20: 直近2回の空所補充で使ったdiscourse型の種類（新しい順）。同じ日の再生成で除外の対象が変わらないよう、当日の記録は読まない。
+// 読めない場合は除外なしで生成する
+async function getRecentDiscourseTypes(todayKey: string): Promise<string[]> {
+  const found: string[] = [];
+  try {
+    const dates = (await getRecentDateKeys(14)).filter(date => date < todayKey);
+    for (const date of dates) {
+      const entries = await readGenerationLog(date);
+      const latest = [...entries].reverse().find(e => e.result === 'success' && e.discourseType);
+      if (latest?.discourseType) found.push(latest.discourseType);
+      if (found.length === 2) break;
+    }
+  } catch (e) {
+    console.warn('[getRecentDiscourseTypes] failed, continuing without exclusions:', e);
+  }
+  return found;
+}
+
 function buildGenerationLogEntry(
   dateKey: string, format: string, result: GenerationLogEntry['result'], forceRefresh: boolean,
   trigger: GenerationTrigger, generationElapsedMs: number, timings: GenerationTimings, note?: string,
@@ -393,6 +432,9 @@ function buildGenerationLogEntry(
     readingQualityWarnings: timings.reading?.qualityWarnings ?? [],
     readingPassageWordCountInitial: timings.reading?.passageWordCountInitial ?? null,
     readingPassageWordCountFinal: timings.reading?.passageWordCountFinal ?? null,
+    discourseType: timings.reading?.discourseType ?? null,
+    discourseTypesExcluded: timings.reading?.discourseTypesExcluded ?? null,
+    readingBalance: timings.reading?.balance ?? null,
     readingCalls: calls,
   };
 }
@@ -524,9 +566,10 @@ async function generateAndRespond(
     const article = await fetchNewsArticle();
     const attempt = forceRefresh || isCron ? await getAndIncrementRefreshAttempt(todayKey) : 0;
     const recentlyUsedWords = await getRecentlyUsedWords();
+    const recentDiscourseTypes = format === 'fill-in-blank' ? await getRecentDiscourseTypes(todayKey) : [];
     generationStart = Date.now();
     const questions = await withTimeout(
-      generateQuestions(article, format, attempt, recentlyUsedWords, timings),
+      generateQuestions(article, format, attempt, recentlyUsedWords, timings, recentDiscourseTypes),
       SOFT_TIMEOUT_MS
     );
     await saveQuestions(todayKey, questions);

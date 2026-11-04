@@ -6,9 +6,12 @@ import type { Article } from './rss';
 import { WORD_BANK, WordEntry, CEFR_BELOW_C1_BLOCKLIST } from './wordbank';
 import { countWords } from './readingTime';
 import {
-  findSharedRuns, runReadingChoiceChecks, formatReadingCheckRecord, findExtremeWords, countHedgeDistribution,
-  EXTREME_WORDS, EXTREME_WORDS_PER_SET_LIMIT, IS_WHAT_CAUSED_PATTERN, IS_WHAT_CAUSED_PER_SET_LIMIT,
+  findSharedRuns, runReadingChoiceChecks, formatReadingCheckRecord, findOverstatedWords, countHedgeDistribution,
+  EXTREME_WORDS, ASSERTIVE_WORDS, EXTREME_WORDS_PER_SET_LIMIT, IS_WHAT_CAUSED_PATTERN, IS_WHAT_CAUSED_PER_SET_LIMIT,
   FIB_LIMITED_DISTRACTOR_TYPES, FIB_LIMITED_DISTRACTOR_PER_SET_LIMIT,
+  DISCOURSE_TYPES, DISCOURSE_RESTRICTED_WORDS, normalizeBlankMarkers, planBalanceRepairs,
+  countOverstatedInWrongChoices, wrongChoicesHaveHedge,
+  isDiscourseType, type BalanceRepairTarget,
 } from './readingChoiceChecks';
 import contentFewshotExample from '../samples/fable5-v5/content-culture.fewshot.json';
 import fillInBlankFewshotExample from '../samples/fable5-v5/fillinblank-2.fewshot.json';
@@ -56,6 +59,8 @@ const READING_RETRY_TIME_BUDGET_MS = 150_000;
 // v5.19: 読解の修正・再生成を打ち切る時刻（生成開始からの経過時間）。route.tsのソフトタイムアウト（270秒）に
 // 達すると手元の問題ごと失敗になるため、その前に実行中の呼び出しを止めて、手元の下書きで出す
 const READING_FINISH_DEADLINE_MS = 240_000;
+// v5.20: 極端化・控えめな表現の配分の修正を行う経過時間の上限。これを超えていたら修正せず、記録だけ残す
+const BALANCE_REPAIR_ELAPSED_LIMIT_MS = 180_000;
 // v5.17: 読解生成（generateReadingOnly）のeffort。Sonnet 5の既定はhigh
 const READING_EFFORT = 'medium' as const;
 
@@ -183,10 +188,10 @@ ${JSON.stringify(contentFewshotExample, null, 2)}`;
 const FILL_IN_BLANK_FEWSHOT_BLOCK = `
 【few-shot見本（出力形式・空所設計の参考。話題・単語は模倣しないこと）】
 以下は品質基準を満たす見本である。模倣すべき点:
-- 空所(3)が discourse 型（懸念が個人レベルを超えて資源配分という制度レベルに及ぶ、という話の展開を問う）で、(1)(2)は content 型であること
+- 空所(3)が discourse 型の consequence（需要の記録の偏りが予算配分にどう響くかという、その結果を問う）で、(1)(2)は content 型であること。実際に使う discourse の種類は、記事に合わせて選ぶこと
 - どの正解も空所の隣の1文だけでは決まらず、2文以上を合わせて一段抽象化しないと選べないこと（evidenceSentences が2文ずつ）
-- 誤答が型1「本文の語を使うが支持されない主張」/型2「後の文・段落と矛盾する主張」/型3「文と文の関係の取り違え」で作られ、「本文と真逆」は1つ（(3)の"has largely been overstated by critics"）、「話題と無関係」は0であること。各誤答の型を distractorTypes に正直に記録していること
-- discourse型の(3)の正解（懸念が個人から制度に波及する）が、本文のどの1文にも明示されていないこと
+- 誤答が型1「本文の語を使うが支持されない主張」/型2「後の文・段落と矛盾する主張」/型3「文と文の関係の取り違え」で作られ、「本文と真逆」は1つ（(3)の"reduce the funding that well-connected areas receive"）、「話題と無関係」は0であること。各誤答の型を distractorTypes に正直に記録していること
+- discourse型の(3)の正解（インターネットに縁の薄い人から資金が離れていく）が、本文のどの1文にも明示されていないこと
 - 選択肢の語数バランス（±2語以内）
 - パッセージの論説構成の質（構成パターン自体は記事内容に応じて変えること）
 
@@ -194,7 +199,7 @@ const FILL_IN_BLANK_FEWSHOT_BLOCK = `
 - 語彙問題の単語・例文シナリオ（単語はWordBankから毎回指定されるものを使う。この見本の単語・シチュエーションを再現しない）
 - 記事の話題（この見本はNHS/医療政策の話題だが、実際の記事内容に基づいて書くこと）
 
-見本(JSON。vocabQuestions/readingPassage/readingPassageJa/readingQuestionsの4フィールドのみが出力対象。titleはこの見本に含まれないが、別途メインの指示に従って必ず出力すること):
+見本(JSON。vocabQuestions/readingPassage/readingPassageJa/readingQuestionsの4フィールドのみが出力対象。titleとdiscourseTypeはこの見本に含まれないが、別途メインの指示に従って必ず出力すること):
 ${JSON.stringify(fillInBlankFewshotExample, null, 2)}`;
 
 // 語彙1問分の使用語を固定するグループ（v5.1.1: モデルに語の配分の自由を与えず、
@@ -685,9 +690,9 @@ const CONTENT_CHOICE_RULES_BLOCK = `
    - 本文にない情報を足す（型5。上限は上記のとおり）
 
    **セット全体の偏りの上限（v5.17。1セット＝4問・誤答12個の合計で数える）:**
-   - **極端な語は誤答全体で2回まで**: ${EXTREME_WORDS.join(' / ')}。1つの誤答に2語あれば2回と数える。
+   - **極端な語と断定語は、合計で誤答全体で${EXTREME_WORDS_PER_SET_LIMIT}回まで（v5.20）**: 極端な語は ${EXTREME_WORDS.join(' / ')}。断定語は ${ASSERTIVE_WORDS.join(' / ')}。1つの誤答に2語あれば2回と数える。言い切りで誤りと分かる誤答にせず、内容のずれで誤りにする。
    - **「X is what (first/originally) caused/led to/prompted/made Y」型の誤答は1セットで1回まで**（"were what originally prompted" "is what ultimately compelled" なども同じ型として数える）。因果の逆転は "because of X, Y ..." "X resulted from Y" など別の構文で書く。
-   - **控えめな表現を正解だけに偏らせない**: may / can / often / tend to / increasingly / likely などの控えめな表現は誤答にも使い（例: 主語をすり替えた誤答を "may" で書く）、正解にも断定的な表現を使ってよい。表現のトーン（断定か控えめか）で正解が分からないようにする。
+   - **控えめな表現を正解だけに偏らせない**: may / might / can / could / appears / seems / likely / tends to / suggests などの控えめな表現は誤答にも使い（例: 主語をすり替えた誤答を "may" で書く）、正解にも断定的な表現を使ってよい。表現のトーン（断定か控えめか）で正解が分からないようにする。v5.20: 正解にこれらの表現を使う場合は、誤答にも必ず使う。控えめに書いた誤答も、本文と食い違う内容のままにする。
 
    **Additional precision rules for wrong choices（v5.5）:**
    - 誤答は本文と無関係な内容を新しく作ってはならない。
@@ -728,7 +733,7 @@ function buildReadingOnlyStaticInstructions(format: ReadingFormat): string {
    - Difficulty: EIKEN Grade 1 level academic English
    - **Structure**: reconstruct the news source into an authentic academic argumentative essay — claim → supporting evidence → counterargument/qualification → synthesis (主張→根拠→反論・限定→総合). Do not just summarize the news article chronologically.
    - **No self-reference**: never refer to the passage's own author in the third person (e.g., "the author contends/argues/notes that..."). State claims directly as the passage's own prose, not as a description of what an external author is doing.
-   - Place exactly 3 blanks marked as (1), (2), (3) — exactly one blank per paragraph
+   - Place exactly 3 blanks marked as ( 1 ), ( 2 ), ( 3 ) (with a space inside the parentheses) — exactly one blank per paragraph
    - Each blank replaces a SHORT PHRASE (3-8 words) that fits grammatically and logically
    - **Blank placement**: position blanks in the middle or end of a sentence — NEVER at the start of a paragraph
    - **Context design**: the words before and after each blank must give grammatical and logical clues, but those clues alone must NOT be enough to pick the answer (see "Blank design" below)
@@ -747,22 +752,30 @@ function buildReadingOnlyStaticInstructions(format: ReadingFormat): string {
 
    **BLANK DESIGN（v5.17）:**
    - **空所の種類**: 3つの空所のうち最低1つは「話の展開」を問う空所（discourse）にする。残りは内容を問う空所（content）でよい。
-     discourse型の例: 前の事例との対比を示す / 別の研究でも同じ結果が出たことを示す / 影響が個人レベルを超えて社会・制度に及んだことを示す / 直前までの複数の事例から読み取れる結論をまとめる
-   - **discourse型の条件（厳守）**: 正解の内容が、本文のどこか1文に明示されていてはならない。複数の文から読み取れる結論か、文と文の関係（対比・類似・波及など）を答えさせること。
-     ❌ discourse型と認めない: "In other words" / "In short" / "That is" などの直後に空所を置き、段落の主題文や別の1文をそのまま言い換えるだけの空所（例: 段落冒頭に "the stakes extend well beyond Merz's personal popularity" があり、"In other words, the consequences are likely to ( 3 )" の正解が "extend far beyond the chancellor himself"）
-     ✅ discourse型: 前の文（個人が取り残される）と後の文（記録された需要に基づく予算配分が地域全体の資源を偏らせる）の関係から、正解 "reaches beyond the individuals directly affected"（懸念が個人から制度に波及する）を選ばせる。どちらの文にも「個人を超える」とは書かれていない
+   - **discourse型の種類（v5.20）**: 次の5種類がある。記事とは別に渡す「discourse型の種類の選び方」に従って、記事の内容に最も自然に合う種類を先に1つ決め、本文を書く前に "discourseType" に出力する。
+     * contrast（対比）: 前の事例や主張と食い違う事実・見方を答えさせる。例: 都市部の利用急増の後の "told a very different story in rural clinics"
+     * similarity（類似）: 別の研究・地域・時代でも同じことが起きたと答えさせる。例: 2つ目の調査を紹介する文の "pointed to much the same pattern"
+     * concession（譲歩）: 反対側の言い分をいったん認める部分を答えさせる。例: "Critics admit that the scheme ( 3 ), yet ..." の "has delivered some real savings"
+     * escalation（〜以上のことをした／個人を超えて影響した）: 事例の影響が想定より一段大きいことを答えさせる。例: "went further than restoring the old rules"
+     * consequence（その結果どうなったか）: 複数の文の因果から導かれる結果を答えさせる。例: 税と規制の説明の後の "ended up driving buyers abroad"
+   - **discourse型の条件（厳守）**: 正解の内容が、本文のどこか1文に明示されていてはならない。複数の文から読み取れる結論か、文と文の関係を答えさせること。
+   - **種類の論理が成り立つこと（厳守）**: 空所の前後の文を読めば、何と何が対比・類似しているのか、何が何の結果なのかを本文の語句で特定できるようにする。比べる2つの片方が本文に書かれていない空所は作らない（例: "followed a remarkably similar trajectory" は、何と似ているのかが本文で特定できなければ不可）。
+     ❌ discourse型と認めない: "In other words" / "In short" / "That is" などの直後に空所を置き、段落の主題文や別の1文をそのまま言い換えるだけの空所（例: 段落冒頭に "the cuts will hit rural hospitals hardest" があり、"In other words, the burden is likely to ( 3 )" の正解が "fall most heavily on the countryside"）
+     ✅ discourse型: 前の文（予算は記録された需要に基づいて配分される）と次の文（オフラインの患者の需要はまばらにしか記録されない）の関係から、正解 "shift money away from those least online"（インターネットに縁の薄い人から資金が離れていく）を選ばせる。どちらの文にも、資金がその人たちから離れるとは書かれていない
    - **正解は隣の1文だけでは決まらない**: 空所の直前・直後の1文を読むだけで選べてはいけない。2文以上の内容を合わせるか、本文の具体例を一段抽象的にまとめないと選べない形にする。
      ❌ NG: 直後の文が "allowing clinicians to concentrate on patients who need face-to-face care" で、正解が "ease the pressure on frontline services"（隣の1文の言い換え）
      ✅ OK: 正解 "ensure scarce clinical resources reach those in need" が、前の文（症状に応じて薬局〜救急まで振り分ける）と後の文（軽症が予約を埋め、重症者が何週間も待つ）の両方を合わせて初めて選べる
    - **隣の文と同じ内容語を使わない**: 正解には、空所を含む文とその直前・直後の文に出てくる内容語（名詞・動詞・形容詞。語形変化を含む）を使わない。"rather than" などの構文も隣の文から写さない。
 
 ${FIB_CHOICE_RULES_BLOCK}${FIB_INTERNAL_FIELDS_BLOCK}${READING_EXPLANATION_FORMAT_BLOCK}
-   **SELF-CHECK（穴埋め・16項目）:**
+   **SELF-CHECK（穴埋め・19項目）:**
    - [ ] 各段落に空欄が1つずつある（計3つ）
    - [ ] 選択肢の語数が±2語以内
    - [ ] 正解以外の選択肢も文法的に前後と接続可能
    - [ ] 誤答に「明らかな外れ」がない
-   - [ ] 3つの空所のうち最低1つが discourse 型（話の展開を問う）
+   - [ ] 3つの空所のうち最低1つが discourse 型（話の展開を問う）で、選んだ種類を "discourseType" に出力している
+   - [ ] 選んだ種類の論理が、空所の前後の文で成り立っている（何と何が対比・類似しているのか、何が何の結果なのかを本文の語句で特定できる）
+   - [ ] 選んだ種類が escalation でない場合、12個の選択肢のどれにも ${DISCOURSE_RESTRICTED_WORDS.map(w => `"${w}"`).join(' ')} を使っていない
    - [ ] どの正解も、空所の直前・直後の1文だけでは選べない（2文以上を合わせるか一段抽象化しないと選べない）
    - [ ] 正解に、空所を含む文と直前・直後の文の内容語を使っていない
    - [ ] 誤答が型1〜3のいずれかで作られている。「本文と真逆」は1セットで最大1つ、「話題と無関係」も最大1つ
@@ -830,8 +843,9 @@ ${CONTENT_FEWSHOT_BLOCK}`;
 
   // ===== JSON examples =====
   const fillInBlankJsonExample = `  "title": "The Dual Purpose of Bioluminescence",
-  "readingPassage": "For decades, scientists have been studying the mysterious phenomenon of deep-sea bioluminescence, the ability of marine organisms to produce light. Researchers initially believed this trait evolved primarily as a defense mechanism, but new findings suggest it may ( 1 ) as well. Some species of shrimp, for instance, flash in distinct rhythmic patterns only during the mating season. Certain fish, meanwhile, appear to change the color of their glow when others of their kind are nearby.\\n\\nThe scientific community has made significant advances in understanding bioluminescence, yet many questions remain. One major challenge has been ( 2 ). Specimens hauled to the surface usually die within hours. Meanwhile, the dim, high-pressure world they come from has long been beyond the reach of ordinary cameras. Recent technological innovations, however, have enabled researchers to collect data that was previously impossible to obtain.\\n\\nWhatever their evolutionary origins, these discoveries ( 3 ). Bioluminescent compounds are increasingly being used in medical research and diagnostics. Engineers, too, are adapting the light-producing mechanisms of marine life to build tools that detect diseases at an early stage.",
-  "readingPassageJa": "数十年にわたり、科学者たちは深海生物の発光現象、すなわち海洋生物が光を発する能力を研究してきた。研究者たちは当初、この特性は主に防御メカニズムとして進化したと考えていたが、新たな知見はそれが__(1)__可能性も示唆している。たとえば、ある種のエビは繁殖期にだけ独特のリズムで明滅する。また、ある種の魚は、近くに同種の個体がいると発光の色を変えるようだ。\\n\\n科学界は生物発光の理解において大きな進歩を遂げたが、多くの疑問が残っている。主な課題の一つは__(2)__ことだった。海面に引き上げられた標本はたいてい数時間で死んでしまう。一方、彼らが暮らす薄暗く高圧の世界には、通常のカメラは長らく届かなかった。しかし最近の技術革新により、以前は不可能だったデータの収集が可能になった。\\n\\n進化上の起源が何であれ、これらの発見は__(3)__。発光化合物は医学研究や診断にますます活用されている。技術者たちもまた、海洋生物の発光の仕組みを応用して、疾患を早期に発見する道具を作り出している。",
+  "discourseType": "contrast",
+  "readingPassage": "For decades, scientists have been studying the mysterious phenomenon of deep-sea bioluminescence, the ability of marine organisms to produce light. Researchers initially believed this trait evolved primarily as a defense mechanism, but new findings suggest it may ( 1 ) as well. Some species of shrimp, for instance, flash in distinct rhythmic patterns only during the mating season. Certain fish, meanwhile, appear to change the color of their glow when others of their kind are nearby.\\n\\nThe scientific community has made significant advances in understanding bioluminescence, yet many questions remain. One major challenge has been ( 2 ). Specimens hauled to the surface usually die within hours. Meanwhile, the dim, high-pressure world they come from has long been beyond the reach of ordinary cameras. Recent technological innovations, however, have enabled researchers to collect data that was previously impossible to obtain.\\n\\nDeep-sea biologists still argue over how the trait first evolved. Laboratories on land, however, ( 3 ). Bioluminescent compounds are increasingly being used in medical research and diagnostics. Engineers, too, are adapting the light-producing mechanisms of marine life to build tools that detect diseases at an early stage.",
+  "readingPassageJa": "数十年にわたり、科学者たちは深海生物の発光現象、すなわち海洋生物が光を発する能力を研究してきた。研究者たちは当初、この特性は主に防御メカニズムとして進化したと考えていたが、新たな知見はそれが__(1)__可能性も示唆している。たとえば、ある種のエビは繁殖期にだけ独特のリズムで明滅する。また、ある種の魚は、近くに同種の個体がいると発光の色を変えるようだ。\\n\\n科学界は生物発光の理解において大きな進歩を遂げたが、多くの疑問が残っている。主な課題の一つは__(2)__ことだった。海面に引き上げられた標本はたいてい数時間で死んでしまう。一方、彼らが暮らす薄暗く高圧の世界には、通常のカメラは長らく届かなかった。しかし最近の技術革新により、以前は不可能だったデータの収集が可能になった。\\n\\n深海生物の研究者は、この特性がどう進化したのかを今も議論している。しかし陸上の研究室は__(3)__。発光化合物は医学研究や診断にますます活用されている。技術者たちもまた、海洋生物の発光の仕組みを応用して、疾患を早期に発見する道具を作り出している。",
   "readingQuestions": [
     {
       "number": 1,
@@ -867,16 +881,16 @@ ${CONTENT_FEWSHOT_BLOCK}`;
       "number": 3,
       "question": "Which phrase best completes blank (3)?",
       "choices": {
-        "A": "remain of purely academic interest",
+        "A": "have settled the evolutionary question",
         "B": "have already cured several serious diseases",
-        "C": "reach far beyond academic curiosity",
-        "D": "have mainly benefited deep-sea engineers"
+        "C": "have put the glow to practical use",
+        "D": "have largely lost interest in the field"
       },
       "answer": "C",
-      "explanation": "【正解】後に医学研究・診断や疾患の早期発見の道具への応用が続くことから、発見の意義が学問の枠を超えて広がるという展開だと分かる。【1: 純粋に学問的な関心にとどまる】【2: すでにいくつかの重い病気を治した】【3: 学問的な好奇心をはるかに超えて広がる】【4: 主に深海の技術者に恩恵をもたらした】",
+      "explanation": "【正解】起源をめぐる議論が続く深海の研究者との対比で、医学研究や早期発見の道具への応用が続くことから、陸上では発光が実用に生かされていると分かる。【1: 進化の問題に決着をつけた】【2: すでにいくつかの重い病気を治した】【3: 発光を実用に生かしている】【4: この分野への関心をほぼ失った】",
       "blankType": "discourse",
-      "evidenceSentences": [11, 12],
-      "distractorTypes": { "A": "opposite", "B": "unsupported", "D": "unsupported" }
+      "evidenceSentences": [10, 12, 13],
+      "distractorTypes": { "A": "relation_error", "B": "unsupported", "D": "opposite" }
     }
   ]`;
 
@@ -920,21 +934,42 @@ Return ONLY valid JSON in this exact format. Output the JSON object itself only 
 }
 
 // 日次で変動する部分（記事本文）。cache_control は付けず、system の2ブロック目として渡す。
-function buildReadingOnlyDynamicContext(article: Article): string {
-  return `## Article
+const DISCOURSE_RESTRICTED_RULE = `3問すべての正解・誤答（12個の選択肢）で ${DISCOURSE_RESTRICTED_WORDS.map(w => `"${w}"`).join(' / ')} を使わない。"extend beyond ..." の正解に "remain confined to ..." の誤答を並べる組み合わせも作らない`;
+
+// v5.20: discourse型の種類の選び方。直近で使った種類が日によって変わるので、キャッシュする静的な指示ではなく動的な文脈に入れる
+function describeDiscourseChoice(excludedDiscourseTypes: string[]): string {
+  const allowed = DISCOURSE_TYPES.filter(t => !excludedDiscourseTypes.includes(t));
+  const excludedLine = excludedDiscourseTypes.length > 0 ? `\n- 直近の空所補充で使った ${excludedDiscourseTypes.join(' / ')} は選ばない` : '';
+  return `- 話の展開を問う空所（discourse）の種類は、${allowed.join(' / ')} の中から、この記事の内容に最も自然に合うものを1つ選び、"discourseType" に出力する${excludedLine}
+- 記事に合わない種類を無理に使わない。選んだ種類の論理が、空所の前後の文で成り立つようにする
+- escalation 以外を選んだ場合は、${DISCOURSE_RESTRICTED_RULE}`;
+}
+
+function buildReadingOnlyDynamicContext(article: Article, format: ReadingFormat, excludedDiscourseTypes: string[]): string {
+  const articleBlock = `## Article
 Title: ${article.title}
 Source: ${article.source}
 Content: ${article.content}`;
+  return format === 'fill-in-blank' ? `${articleBlock}\n\n## discourse型の種類の選び方\n${describeDiscourseChoice(excludedDiscourseTypes)}` : articleBlock;
+}
+
+interface ReadingDraft {
+  title: string;
+  discourseType?: string; // v5.20: 空所補充のみ。モデルが選んだdiscourse型の種類
+  readingPassage: string;
+  readingPassageJa: string;
+  readingQuestions: ReadingQuestion[];
 }
 
 async function generateReadingOnly(
   article: Article,
   format: ReadingFormat,
+  excludedDiscourseTypes: string[],
   errors?: string[],
   stats?: ReadingGenerationStats,
   signal?: AbortSignal
-): Promise<{ title: string; readingPassage: string; readingPassageJa: string; readingQuestions: ReadingQuestion[] }> {
-  let dynamicContext = buildReadingOnlyDynamicContext(article);
+): Promise<ReadingDraft> {
+  let dynamicContext = buildReadingOnlyDynamicContext(article, format, excludedDiscourseTypes);
   if (errors && errors.length > 0) {
     dynamicContext += `\n\n## ⚠️ 前回の生成で以下のエラーが検出されました。必ず修正してください：\n${errors.map(e => `- ${e}`).join('\n')}`;
   }
@@ -964,12 +999,7 @@ async function generateReadingOnly(
     console.error(`[Reading] レスポンスがmax_tokens(${response.usage?.output_tokens})で打ち切られた（JSON未完成の可能性が高い）`);
   }
   try {
-    return parseJson(text) as {
-      title: string;
-      readingPassage: string;
-      readingPassageJa: string;
-      readingQuestions: ReadingQuestion[];
-    };
+    return parseJson(text) as ReadingDraft;
   } catch (e) {
     console.error('[Reading] JSON parse error:', e);
     console.error('[Reading] Claude response (full, length=' + text.length + '):', text);
@@ -2401,20 +2431,34 @@ function groupReadingErrorsByQuestionNumber(errors: string[]): { perQuestion: Ma
 
 // v5.17: セット全体で数える上限（極端な語・is what型・真逆/無関係の誤答）のうち、修正対象以外の設問で
 // すでに使われている分を数え、この設問で使ってよい残り回数を修正プロンプトに渡す
-function describeSetBudgetForRepair(format: ReadingFormat, questions: ReadingQuestion[], targetIdx: number): string {
+function describeSetBudgetForRepair(format: ReadingFormat, questions: ReadingQuestion[], targetIdx: number, discourseType: string | undefined): string {
   const others = questions.filter((_, i) => i !== targetIdx);
   const wrongTexts = (q: ReadingQuestion) => CHOICE_KEYS.filter(k => k !== q.answer).map(k => q.choices[k] ?? '');
   if (format === 'content') {
-    const extremeUsed = others.flatMap(wrongTexts).flatMap(findExtremeWords).length;
+    const overstatedUsed = others.flatMap(wrongTexts).flatMap(findOverstatedWords).length;
     const isWhatUsed = others.flatMap(wrongTexts).filter(t => IS_WHAT_CAUSED_PATTERN.test(t)).length;
-    return `- 極端な語（${EXTREME_WORDS.join(' / ')}）: 他の設問の誤答ですでに${extremeUsed}回使われている。この設問の誤答で使ってよいのは最大${Math.max(0, EXTREME_WORDS_PER_SET_LIMIT - extremeUsed)}回
+    return `- 極端な語（${EXTREME_WORDS.join(' / ')}）と断定語（${ASSERTIVE_WORDS.join(' / ')}）の合計: 他の設問の誤答ですでに${overstatedUsed}回使われている。この設問の誤答で使ってよいのは最大${Math.max(0, EXTREME_WORDS_PER_SET_LIMIT - overstatedUsed)}回
 - 「X is what caused/led/prompted Y」型: 他の設問ですでに${isWhatUsed}回。この設問で使ってよいのは最大${Math.max(0, IS_WHAT_CAUSED_PER_SET_LIMIT - isWhatUsed)}回`;
   }
-  return FIB_LIMITED_DISTRACTOR_TYPES.map(t => {
+  const distractorBudget = FIB_LIMITED_DISTRACTOR_TYPES.map(t => {
     const used = others.flatMap(q => Object.values(q.distractorTypes ?? {})).filter(v => v === t).length;
     const label = t === 'opposite' ? '「本文と真逆」（opposite）' : '「話題と無関係」（off_topic）';
     return `- ${label}の誤答: 他の設問ですでに${used}つ。この設問で使ってよいのは最大${Math.max(0, FIB_LIMITED_DISTRACTOR_PER_SET_LIMIT - used)}つ`;
   }).join('\n');
+  return discourseType === 'escalation' ? distractorBudget : `${distractorBudget}\n- ${DISCOURSE_RESTRICTED_RULE}`;
+}
+
+// v5.20: 極端化・控えめな表現の配分の修正で、対象の設問に残っている問題。修正の指示と、修正後の確認の両方に使う
+function checkBalanceTarget(q: ReadingQuestion, num: number, target: BalanceRepairTarget): string[] {
+  const errors: string[] = [];
+  const overstated = countOverstatedInWrongChoices(q);
+  if (target.allowedOverstated !== undefined && overstated.length > target.allowedOverstated) {
+    errors.push(`読解(${num}): 誤答の極端な語・断定語が${overstated.length}回（${overstated.join(', ')}）。この設問で使えるのは${target.allowedOverstated}回まで。言い切りの語を除き、内容のずれで誤りにする`);
+  }
+  if (target.needsHedge && !wrongChoicesHaveHedge(q)) {
+    errors.push(`読解(${num}): 控えめな表現が正解にだけ出ている。誤答の少なくとも1つに may / might / can / could / appears / seems / likely / tends to / suggests のいずれかを入れる。控えめに書いても誤答は本文と食い違う内容のままにする`);
+  }
+  return errors;
 }
 
 function buildReadingQuestionRepairPrompt(
@@ -2555,6 +2599,8 @@ async function repairReadingQuestions(
   questions: ReadingQuestion[],
   errorsByNumber: Map<number, string[]>,
   deadlineAt: number,
+  discourseType: string | undefined,
+  balanceTargets: Map<number, BalanceRepairTarget>,
   stats?: ReadingGenerationStats
 ): Promise<ReadingQuestion[]> {
   const updated = [...questions];
@@ -2573,7 +2619,8 @@ async function repairReadingQuestions(
       question: num, reasons: initialErrors.map(e => e.slice(0, 200)), attempts: 0, resolved: false,
     };
     stats?.repairs.push(repairRecord);
-    const setBudget = describeSetBudgetForRepair(format, questions, idx);
+    const setBudget = describeSetBudgetForRepair(format, questions, idx, discourseType);
+    const balanceTarget = balanceTargets.get(num);
     for (let attempt = 1; attempt <= 2; attempt++) {
       const remainingMs = deadlineAt - Date.now();
       if (remainingMs <= 0) {
@@ -2592,8 +2639,10 @@ async function repairReadingQuestions(
           continue;
         }
         const trial = questions.map((q, i) => (i === idx ? candidate : q));
-        const remaining = collectReadingQuestionScopedErrors(passage, trial, format)
-          .filter(e => e.startsWith(`読解(${num})`));
+        const remaining = [
+          ...collectReadingQuestionScopedErrors(passage, trial, format).filter(e => e.startsWith(`読解(${num})`)),
+          ...(balanceTarget ? checkBalanceTarget(candidate, num, balanceTarget) : []),
+        ];
         // v5.17: 修正で書き換わった選択肢を記録する（誤答まで書き換わったかを後から確認できるように）
         const changedKeys = CHOICE_KEYS.filter(k => candidate.choices[k] !== original.choices?.[k]);
         console.log(`[Reading] question ${num} repair attempt ${attempt}/2 changed: choices=[${changedKeys.join(',')}] answer=${candidate.answer === original.answer ? 'same' : `${original.answer}->${candidate.answer}`} explanation=${candidate.explanation === original.explanation ? 'same' : 'changed'}`);
@@ -2615,7 +2664,7 @@ async function repairReadingQuestions(
         console.warn(`[Reading] question ${num} repair attempt ${attempt}/2 failed:`, e);
       }
     }
-    console.warn(`[Reading] question ${num}: 2回の修正後も未解決。エラーが最も少ない版を採用:`, lastErrors);
+    console.warn(`[Reading] question ${num}: 修正${repairRecord.attempts}回の後も未解決。エラーが最も少ない版を採用:`, lastErrors);
   }));
   return updated;
 }
@@ -2652,6 +2701,21 @@ export interface ReadingGenerationStats {
   // v5.19: 読解本文の語数。初回生成の時点と、修正・作り直しが終わった時点
   passageWordCountInitial?: number;
   passageWordCountFinal?: number;
+  // v5.20: 空所補充でモデルが選んだdiscourse型の種類と、直近で使ったため選ばせなかった種類（内容一致の日は入らない）
+  discourseType?: string;
+  discourseTypesExcluded?: string[];
+  // v5.20: 内容一致の極端化・控えめな表現の配分の修正。修正の理由そのものはrepairsのreasonsに入る
+  balance?: ReadingBalanceRecord;
+}
+
+export interface ReadingBalanceRecord {
+  overstatedTotalBefore: number;
+  overstatedTotalAfter?: number;
+  hedgesBefore: { correct: number; wrong: number; warn: boolean };
+  hedgesAfter?: { correct: number; wrong: number; warn: boolean };
+  targetQuestions: number[];
+  // 修正が必要だったが行わなかった理由（時間切れなど）
+  skippedReason?: string;
 }
 
 // v5.19: 読解のハードエラー。structureが残れば生成を失敗させ、qualityだけなら警告を付けて配信する
@@ -2665,7 +2729,8 @@ export async function generateQuestions(
   format: ReadingFormat,
   attempt = 0,
   recentlyUsedWords?: Set<string>,
-  timings?: GenerationTimings
+  timings?: GenerationTimings,
+  recentDiscourseTypes: string[] = []
 ): Promise<GeneratedQuestions> {
   const jstDay = new Date(Date.now() + 9 * 60 * 60 * 1000).getDate();
   // v5.2 A-1: 呼び出し元(route.ts)が集めた直近30日分の出題済み語 + 初期シードを合わせて除外集合とする
@@ -2680,6 +2745,7 @@ export async function generateQuestions(
   // タイムアウトリスクを下げつつ、互いに独立なので並列実行でレイテンシも短縮する） =====
   const genStart = Date.now();
   const readingStats: ReadingGenerationStats = { calls: [], repairedQuestionCount: 0, repairs: [], retryCount: 0, legacyWarnings: [], qualityWarnings: [] };
+  if (format === 'fill-in-blank') readingStats.discourseTypesExcluded = recentDiscourseTypes;
   if (timings) timings.reading = readingStats;
   const [vocabDraft, readingDraft] = await Promise.all([
     generateVocabOnly(wordSet.groups, undefined, excludedWords).then(r => {
@@ -2688,7 +2754,7 @@ export async function generateQuestions(
       console.log(`[Timing] vocab initial: ${ms}ms`);
       return r;
     }),
-    generateReadingOnly(trimmedArticle, format, undefined, readingStats).then(r => {
+    generateReadingOnly(trimmedArticle, format, recentDiscourseTypes, undefined, readingStats).then(r => {
       const ms = Date.now() - genStart;
       if (timings) timings.readingInitialMs = ms;
       if (typeof r.readingPassage === 'string') readingStats.passageWordCountInitial = countWords(r.readingPassage);
@@ -2754,16 +2820,39 @@ export async function generateQuestions(
     let hardErrors = collectHardErrors(finalReading);
     readingStats.hardErrors = hardErrors;
 
+    // v5.20: 内容一致の極端化と控えめな表現の配分は、ハードエラーとは別に、設問単位の修正だけの対象にする
+    // （本文全体の再生成はしない）。1セット2問まで、経過時間が上限を超えていたら修正せず記録だけ残す
+    let balanceTargets = new Map<number, BalanceRepairTarget>();
+    if (format === 'content' && hardErrors.structure.length === 0) {
+      const plan = planBalanceRepairs(finalReading.readingQuestions);
+      const elapsedMs = Date.now() - genStart;
+      const skip = plan.targets.size > 0 && elapsedMs > BALANCE_REPAIR_ELAPSED_LIMIT_MS;
+      if (!skip) balanceTargets = plan.targets;
+      readingStats.balance = {
+        overstatedTotalBefore: plan.overstatedTotal,
+        hedgesBefore: plan.hedges,
+        targetQuestions: [...balanceTargets.keys()],
+        ...(skip ? { skippedReason: `経過時間${elapsedMs}msが上限${BALANCE_REPAIR_ELAPSED_LIMIT_MS}msを超えたため修正しなかった` } : {}),
+      };
+      if (skip) console.warn(`[Reading] ${readingStats.balance.skippedReason}:`, plan);
+    }
+
     // v5.12: 設問番号が特定できるエラー（"読解(N): ..."）は、該当設問だけを対象にした軽量な
     // 修正リクエストで直す。本文全体の再生成より出力が小さく数秒で終わるため、初回生成が長引いた
     // ケース（後述のREADING_RETRY_TIME_BUDGET_MS判定）でも予算切れの影響を受けにくい。
-    if (allErrors(hardErrors).length > 0) {
+    if (allErrors(hardErrors).length > 0 || balanceTargets.size > 0) {
       const { perQuestion, global: globalErrorsBeforeRepair } = groupReadingErrorsByQuestionNumber(allErrors(hardErrors));
+      for (const [num, target] of balanceTargets) {
+        const errors = checkBalanceTarget(finalReading.readingQuestions[num - 1], num, target);
+        if (errors.length > 0) perQuestion.set(num, [...(perQuestion.get(num) ?? []), ...errors]);
+      }
       if (perQuestion.size > 0) {
         const repairStart = Date.now();
         readingStats.repairedQuestionCount += perQuestion.size;
         try {
-          const repairedQuestions = await repairReadingQuestions(finalReading.readingPassage, format, finalReading.readingQuestions, perQuestion, readingDeadlineAt, readingStats);
+          const repairedQuestions = await repairReadingQuestions(
+            finalReading.readingPassage, format, finalReading.readingQuestions, perQuestion, readingDeadlineAt, finalReading.discourseType, balanceTargets, readingStats
+          );
           finalReading = { ...finalReading, readingQuestions: repairedQuestions };
           console.log(`[Timing] reading per-question repair (${perQuestion.size}問): ${Date.now() - repairStart}ms`);
         } catch (e) {
@@ -2794,7 +2883,7 @@ export async function generateQuestions(
       try {
         readingStats.retryCount++;
         const retried = await generateReadingOnly(
-          trimmedArticle, format, retryReasons, readingStats, AbortSignal.timeout(Math.max(1, readingDeadlineAt - retryStart))
+          trimmedArticle, format, recentDiscourseTypes, retryReasons, readingStats, AbortSignal.timeout(Math.max(1, readingDeadlineAt - retryStart))
         );
         console.log(`[Timing] reading retry: ${Date.now() - retryStart}ms`);
         const retriedErrors = collectHardErrors(retried);
@@ -2824,6 +2913,25 @@ export async function generateQuestions(
     if (hardErrors.quality.length > 0) {
       console.warn('[Reading] 修正・作り直しの後も質の問題が残っているが、警告を付けて配信する:', hardErrors.quality);
       readingStats.qualityWarnings.push(...hardErrors.quality);
+    }
+    if (format === 'fill-in-blank') {
+      const chosen = finalReading.discourseType;
+      if (isDiscourseType(chosen)) readingStats.discourseType = chosen;
+      else readingStats.legacyWarnings.push(`読解: discourseTypeの出力が不正（${JSON.stringify(chosen)}）`);
+      if (chosen !== undefined && recentDiscourseTypes.includes(chosen)) {
+        readingStats.legacyWarnings.push(`読解: 直近で使った種類を選んだ（${chosen}）`);
+      }
+    }
+    if (readingStats.balance) {
+      const after = planBalanceRepairs(finalReading.readingQuestions);
+      readingStats.balance.overstatedTotalAfter = after.overstatedTotal;
+      readingStats.balance.hedgesAfter = after.hedges;
+      if (after.overstatedTotal > EXTREME_WORDS_PER_SET_LIMIT) {
+        readingStats.qualityWarnings.push(`読解: 誤答の極端な語・断定語が1セット${after.overstatedTotal}回（上限${EXTREME_WORDS_PER_SET_LIMIT}回）`);
+      }
+      if (after.hedges.warn) {
+        readingStats.qualityWarnings.push(`読解: 控えめな表現が正解にだけ出ている（正解${after.hedges.correct}回・誤答0回）`);
+      }
     }
 
     if (format === 'content') {
@@ -2887,7 +2995,7 @@ export async function generateQuestions(
     readingFormat: format,
     vocabQuestions,
     title: finalReading.title,
-    readingPassage: finalReading.readingPassage,
+    readingPassage: format === 'fill-in-blank' ? normalizeBlankMarkers(finalReading.readingPassage) : finalReading.readingPassage,
     readingPassageJa: finalReading.readingPassageJa,
     readingQuestions: finalReading.readingQuestions,
     generatedAt: new Date().toISOString(),
@@ -2896,7 +3004,7 @@ export async function generateQuestions(
   // v5.17: 選択肢の偏りの機械チェック（両形式。警告ログのみで再生成はしない）。
   // ログの記号が画面と一致するよう、シャッフル後に行う（distractorTypesはshuffleChoicesで記号を付け替え済み）
   const dateKey = new Date(Date.now() + 9 * 60 * 60 * 1000).toISOString().slice(0, 10);
-  const checkRecords = runReadingChoiceChecks(shuffled.readingPassage, shuffled.readingQuestions, format);
+  const checkRecords = runReadingChoiceChecks(shuffled.readingPassage, shuffled.readingQuestions, format, finalReading.discourseType);
   for (const r of checkRecords) {
     const line = formatReadingCheckRecord(dateKey, format, r);
     if (r.warn) console.warn(line);
