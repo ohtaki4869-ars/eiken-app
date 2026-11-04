@@ -1,6 +1,6 @@
 // 読解選択肢の偏りを測る機械チェック（v5.17）。
 // どれも警告ログを出すだけで、再生成・修正には使わない（1週間ほどの集計を見てからリトライ対象にするか判断する）。
-// 例外は getWordNgrams で、既存のハードエラー checkCorrectChoiceCopiesPassage（lib/claude.ts）も使う。
+// 例外は findSharedRuns で、既存のハードエラー checkCorrectChoiceCopiesPassage（lib/claude.ts）も使う。
 // claude.ts（サーバー専用SDKを含む）から読み込まれ、単体でも実行できるよう実行時importを持たない。
 import type { ReadingFormat, ReadingQuestion } from './claude';
 
@@ -18,15 +18,6 @@ export function tokenizeWords(text: string): string[] {
     .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
     .split(/\s+/)
     .filter(Boolean);
-}
-
-export function getWordNgrams(text: string, n: number): Set<string> {
-  const words = tokenizeWords(text);
-  const grams = new Set<string>();
-  for (let i = 0; i + n <= words.length; i++) {
-    grams.add(words.slice(i, i + n).join(' '));
-  }
-  return grams;
 }
 
 // aとbが共有する最長の連続語数（正規化後）
@@ -47,6 +38,27 @@ export function longestCommonRun(a: string, b: string): { length: number; phrase
     prev = cur;
   }
   return best;
+}
+
+// v5.19: aとbが共有するminLength語以上の連続語句を、それ以上伸ばせない形ですべて返す（長い順）。
+// 修正プロンプトに一致箇所をそのまま示すために、最初の5語だけでなく語句全体を取り出す
+export function findSharedRuns(a: string, b: string, minLength: number): string[] {
+  const wa = tokenizeWords(a);
+  const wb = tokenizeWords(b);
+  const runs = new Set<string>();
+  let prev = new Array<number>(wb.length + 1).fill(0);
+  for (let i = 1; i <= wa.length; i++) {
+    const cur = new Array<number>(wb.length + 1).fill(0);
+    for (let j = 1; j <= wb.length; j++) {
+      if (wa[i - 1] === wb[j - 1]) cur[j] = prev[j - 1] + 1;
+      // 次の語も一致するなら、まだ伸びる途中なので記録しない
+      const extends_ = i < wa.length && j < wb.length && wa[i] === wb[j];
+      if (cur[j] >= minLength && !extends_) runs.add(wa.slice(i - cur[j], i).join(' '));
+    }
+    prev = cur;
+  }
+  const sorted = [...runs].sort((x, y) => y.length - x.length);
+  return sorted.filter((r, i) => !sorted.slice(0, i).some(longer => ` ${longer} `.includes(` ${r} `)));
 }
 
 // 本文を文に分ける。evidenceSentences の文番号（1始まり・段落をまたいで通し番号）と同じ規則。

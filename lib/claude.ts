@@ -6,7 +6,7 @@ import type { Article } from './rss';
 import { WORD_BANK, WordEntry, CEFR_BELOW_C1_BLOCKLIST } from './wordbank';
 import { countWords } from './readingTime';
 import {
-  getWordNgrams, runReadingChoiceChecks, formatReadingCheckRecord, findExtremeWords, countHedgeDistribution,
+  findSharedRuns, runReadingChoiceChecks, formatReadingCheckRecord, findExtremeWords, countHedgeDistribution,
   EXTREME_WORDS, EXTREME_WORDS_PER_SET_LIMIT, IS_WHAT_CAUSED_PATTERN, IS_WHAT_CAUSED_PER_SET_LIMIT,
   FIB_LIMITED_DISTRACTOR_TYPES, FIB_LIMITED_DISTRACTOR_PER_SET_LIMIT,
 } from './readingChoiceChecks';
@@ -53,6 +53,9 @@ const READING_MODEL = process.env.READING_MODEL ?? 'claude-sonnet-5';
 const ANNOTATION_MODEL = process.env.ANNOTATION_MODEL ?? 'claude-sonnet-5';
 // v5.6: 読解リトライを許可する経過時間の上限（route.ts のソフトタイムアウトと合わせて調整）
 const READING_RETRY_TIME_BUDGET_MS = 150_000;
+// v5.19: 読解の修正・再生成を打ち切る時刻（生成開始からの経過時間）。route.tsのソフトタイムアウト（270秒）に
+// 達すると手元の問題ごと失敗になるため、その前に実行中の呼び出しを止めて、手元の下書きで出す
+const READING_FINISH_DEADLINE_MS = 240_000;
 // v5.17: 読解生成（generateReadingOnly）のeffort。Sonnet 5の既定はhigh
 const READING_EFFORT = 'medium' as const;
 
@@ -928,7 +931,8 @@ async function generateReadingOnly(
   article: Article,
   format: ReadingFormat,
   errors?: string[],
-  stats?: ReadingGenerationStats
+  stats?: ReadingGenerationStats,
+  signal?: AbortSignal
 ): Promise<{ title: string; readingPassage: string; readingPassageJa: string; readingQuestions: ReadingQuestion[] }> {
   let dynamicContext = buildReadingOnlyDynamicContext(article);
   if (errors && errors.length > 0) {
@@ -946,7 +950,7 @@ async function generateReadingOnly(
       { type: 'text', text: buildReadingOnlyStaticInstructions(format), cache_control: { type: 'ephemeral' } },
     ],
     messages: [{ role: 'user', content: dynamicContext }],
-  });
+  }, { signal });
   const response = await stream.finalMessage();
   const text = extractText(response);
   logUsage('Reading', READING_MODEL, response);
@@ -1882,29 +1886,24 @@ function stripInternalFields(q: ReadingQuestion): ReadingQuestion {
   return clone;
 }
 
-// 本文と正解選択肢が5語以上の連続語句を共有していないか（簡易文字列一致検査。正規化はgetWordNgrams側、v5.17でアポストロフィ対応）
+// 本文と正解選択肢が5語以上の連続語句を共有していないか（簡易文字列一致検査。正規化はtokenizeWords側、v5.17でアポストロフィ対応）
 function checkCorrectChoiceCopiesPassage(passage: string, questions: ReadingQuestion[]): ValidationResult {
   const errors: string[] = [];
-  const passageGrams = getWordNgrams(passage, 5);
   questions.forEach((q, i) => {
     const num = i + 1;
     const answerText = q.choices[q.answer as ChoiceKey];
     if (!answerText) return;
-    const choiceGrams = getWordNgrams(answerText, 5);
-    const overlap = [...choiceGrams].find(g => passageGrams.has(g));
-    if (overlap) {
-      errors.push(`読解(${num}): 正解選択肢が本文と5語以上連続一致（"${overlap}"）`);
+    const runs = findSharedRuns(answerText, passage, 5);
+    if (runs.length > 0) {
+      errors.push(`読解(${num}): 正解選択肢が本文と5語以上連続一致（${runs.map(r => `"${r}"`).join(' / ')}）`);
     }
   });
   return { valid: errors.length === 0, errors };
 }
 
-// ===== v5.7: タイトルの機械チェック（空文字でない・10語以内）。両形式共通・リトライ対象 =====
+// ===== v5.7: タイトルの機械チェック（10語以内）。両形式共通・リトライ対象。空文字は構造の問題（v5.19、collectReadingStructureErrors） =====
 function checkTitleValid(title: string): ValidationResult {
-  const trimmed = (title ?? '').trim();
-  if (trimmed.length === 0) {
-    return { valid: false, errors: ['タイトルが空文字'] };
-  }
+  const trimmed = title.trim();
   const wordCount = trimmed.split(/\s+/).filter(Boolean).length;
   if (wordCount > 10) {
     return { valid: false, errors: [`タイトルが${wordCount}語（上限10語を超過）: "${trimmed}"`] };
@@ -1937,7 +1936,6 @@ function checkFillInBlankParagraphDistribution(passage: string): ValidationResul
   }
 
   const countsPerParagraph = paragraphs.map(p => (p.match(/\(\s*[1-3]\s*\)/g) ?? []).length);
-  const totalBlanks = countsPerParagraph.reduce((a, b) => a + b, 0);
   const breakdown = countsPerParagraph.map((c, i) => `段落${i + 1}: ${c}個`).join(', ');
 
   const unevenDistribution = countsPerParagraph.some(c => c !== 1);
@@ -1945,11 +1943,60 @@ function checkFillInBlankParagraphDistribution(passage: string): ValidationResul
     errors.push(`読解: 空所の段落ごとの配置が${breakdown} — 各段落ちょうど1個である必要があります`);
   }
 
-  if (totalBlanks !== 3) {
-    errors.push(`読解: 空所(1)(2)(3)の合計出現数が${totalBlanks}個（想定3個、内訳: ${breakdown}）`);
-  }
-
   return { valid: errors.length === 0, errors };
+}
+
+// ===== v5.19: 読解の構造チェック（直らなければ生成を失敗させる） =====
+// これ以外のハードエラーは「質の問題」で、修正・作り直しの後も残れば警告を付けて出す。
+// 設問として解答できない・画面やシャッフルが動かないものだけをここに置く
+
+const READING_QUESTION_COUNT: Record<ReadingFormat, number> = { content: 4, 'fill-in-blank': 3 };
+
+function checkReadingQuestionStructure(q: ReadingQuestion, num: number): string[] {
+  if (!q || typeof q !== 'object') return [`読解(${num}): 設問の形式が不正`];
+  const errors: string[] = [];
+  if (typeof q.question !== 'string' || q.question.trim() === '') errors.push(`読解(${num}): 設問文が空`);
+  const choices = q.choices as unknown as Record<string, unknown> | undefined;
+  if (!choices || typeof choices !== 'object') {
+    errors.push(`読解(${num}): 選択肢がない`);
+  } else {
+    const keys = Object.keys(choices);
+    const emptyKeys = CHOICE_KEYS.filter(k => typeof choices[k] !== 'string' || (choices[k] as string).trim() === '');
+    if (keys.length !== CHOICE_KEYS.length || emptyKeys.length > 0) {
+      errors.push(`読解(${num}): 選択肢がA〜Dの4つ揃っていない（キー: ${keys.join(',')}${emptyKeys.length > 0 ? `、欠落・空: ${emptyKeys.join(',')}` : ''}）`);
+    }
+  }
+  if (!CHOICE_KEYS.includes(q.answer as ChoiceKey)) errors.push(`読解(${num}): 正解の記号が不正（"${q.answer}"）`);
+  if (typeof q.explanation !== 'string') errors.push(`読解(${num}): 解説がない`);
+  return errors;
+}
+
+// 空所(1)(2)(3)が本文に1回ずつ出ているか（設問と空所が対応しないと解答できない）
+function checkFillInBlankBlanks(passage: string): string[] {
+  const numbers = [...passage.matchAll(/\(\s*([1-3])\s*\)/g)].map(m => m[1]);
+  const isComplete = ['1', '2', '3'].every(n => numbers.filter(x => x === n).length === 1);
+  return isComplete ? [] : [`読解: 空所(1)(2)(3)が1回ずつ出ていない（検出: [${numbers.join(', ')}]）`];
+}
+
+function collectReadingStructureErrors(
+  reading: { title: string; readingPassage: string; readingQuestions: ReadingQuestion[] },
+  format: ReadingFormat
+): string[] {
+  const errors: string[] = [];
+  if (typeof reading.title !== 'string' || reading.title.trim() === '') errors.push('タイトルが空文字');
+  const hasPassage = typeof reading.readingPassage === 'string' && reading.readingPassage.trim() !== '';
+  if (!hasPassage) errors.push('読解: 本文が空');
+  if (!Array.isArray(reading.readingQuestions)) {
+    errors.push('読解: 設問の配列がない');
+    return errors;
+  }
+  const expected = READING_QUESTION_COUNT[format];
+  if (reading.readingQuestions.length !== expected) {
+    errors.push(`読解: 設問数が${reading.readingQuestions.length}問（想定${expected}問）`);
+  }
+  errors.push(...reading.readingQuestions.flatMap((q, i) => checkReadingQuestionStructure(q, i + 1)));
+  if (format === 'fill-in-blank' && hasPassage) errors.push(...checkFillInBlankBlanks(reading.readingPassage));
+  return errors;
 }
 
 // ===== v5.2 A-3: 中国語簡体字混入チェック（警告のみ・リトライには乗せない） =====
@@ -2370,7 +2417,9 @@ function describeSetBudgetForRepair(format: ReadingFormat, questions: ReadingQue
   }).join('\n');
 }
 
-function buildReadingQuestionRepairPrompt(format: ReadingFormat, passage: string, question: ReadingQuestion, errors: string[], setBudget: string): string {
+function buildReadingQuestionRepairPrompt(
+  format: ReadingFormat, passage: string, question: ReadingQuestion, errors: string[], setBudget: string, isSecondAttempt: boolean
+): string {
   const hasChoiceDrafts = format === 'content' && !!question.choiceDrafts;
   const questionForPrompt: Record<string, unknown> = {
     number: question.number,
@@ -2410,6 +2459,24 @@ function buildReadingQuestionRepairPrompt(format: ReadingFormat, passage: string
   "explanation": "..."${hasBlankMeta ? ',\n  "blankType": "content" | "discourse",\n  "evidenceSentences": [...],\n  "distractorTypes": { "誤答の記号": "unsupported" | "contradicts_later" | "relation_error" | "opposite" | "off_topic" }' : ''}
 }`;
 
+  // v5.19: 5語連続一致は、一致した語句そのものを示して書き換えを求める（11/3は指摘だけでは正解が書き換わらなかった）
+  const correctKey = question.answer as ChoiceKey;
+  const correctText = question.choices?.[correctKey] ?? '';
+  const copiedRuns = errors.some(e => e.includes('5語以上連続一致')) ? findSharedRuns(correctText, passage, 5) : [];
+  const copiedRunsBlock = copiedRuns.length > 0 ? `
+## 本文と一致している語句（必ず解消すること）
+正解の選択肢${correctKey}は、本文と次の語句が連続して一致している（大文字・小文字と句読点は区別せずに判定している）。
+${copiedRuns.map(r => `- "${r}"`).join('\n')}
+
+- 選択肢${correctKey}の文そのものを書き換える。上の語句を使わず、別の語と別の構文で同じ意味を表す
+- 語順を保ったまま1語だけ入れ替えるのは不可。本文と同じ語が5語以上続く箇所を残さない
+- 選択肢${correctKey}を元の文のまま返すのは不可
+` : '';
+  const secondAttemptBlock = isSecondAttempt ? `
+## 前回の修正について
+上の設問は1回修正した後のものだが、検出された問題点がまだ直っていない。同じ内容を返さず、問題点のある箇所を必ず書き換えること。
+` : '';
+
   return `英検1級（EIKEN Grade 1）レベルの読解問題のうち、設問1問だけを修正してください。他の設問には触れません。
 
 ## 本文
@@ -2420,11 +2487,10 @@ ${JSON.stringify(questionForPrompt, null, 2)}
 
 ## 検出された問題点（すべて必ず修正すること）
 ${errors.map(e => `- ${e}`).join('\n')}
-
+${copiedRunsBlock}${secondAttemptBlock}
 ## 修正方針
 - 指摘された問題点だけを修正し、それ以外（正解の位置・設問の意図・他の選択肢の趣旨）はできる限り維持する
 - 書き換える選択肢・解説は、下の「選択肢・誤答のルール」と「解説の形式」を本体の生成時と同じ基準で満たすこと（修正だからといって誤答の質を落とさない）
-- 「正解選択肢が本文と5語以上連続一致」の指摘がある場合、該当箇所を本文の語順・表現のまま使わず、意味を保ったまま言い換える（paraphrase）。語の入れ替えだけでなく構文も変える
 - 解説の文字数超過の指摘がある場合、【正解】【1】【2】【3】【4】の各項目を簡潔にし、不正解の理由説明は書かず、合計300字以内（目安150〜250字）に収める
 ${hasChoiceDrafts ? '- choiceDraftsを含める場合、sourceSpan（本文中の根拠引用）とdistractorType（誤答種別）の整合性も保つ\n' : ''}
 ## セット全体の上限のうち、この設問で使える残り（他の設問は修正しないため、この範囲に収めること）
@@ -2435,7 +2501,8 @@ ${format === 'content' ? CONTENT_CHOICE_RULES_BLOCK : FIB_CHOICE_RULES_BLOCK}${h
 ## 解説の形式（本体の生成プロンプトと共通）
 ${READING_EXPLANATION_FORMAT_BLOCK}
 ## 出力前の確認
-- 指摘された問題点がすべて直っている
+- 指摘された問題点がすべて直っている${copiedRuns.length > 0 ? `
+- 選択肢${correctKey}に、上に示した語句が残っていない` : ''}
 - 書き換えた誤答が上のルール（型、極端な語・is what型・真逆/無関係の残り回数、控えめな表現の配分、代名詞、英文としての一貫性）を満たしている
 - explanationが【正解】1文＋「【N: 訳文】」形式の4択の日本語訳のみで、不正解の理由を書いていない
 
@@ -2448,15 +2515,17 @@ async function generateReadingQuestionRepair(
   format: ReadingFormat,
   question: ReadingQuestion,
   errors: string[],
-  setBudget: string
+  setBudget: string,
+  isSecondAttempt: boolean,
+  signal: AbortSignal
 ): Promise<ReadingQuestion> {
   const response = await client.messages.create({
     model: READING_MODEL,
     // v5.17: 2000ではadaptive thinkingで使い切ってJSONが途中で切れる例があった（試し生成でstop_reason=max_tokens）。
     // 共有ルールを入れてプロンプトが長くなったこともあり8000に引き上げ
     max_tokens: 8000,
-    messages: [{ role: 'user', content: buildReadingQuestionRepairPrompt(format, passage, question, errors, setBudget) }],
-  });
+    messages: [{ role: 'user', content: buildReadingQuestionRepairPrompt(format, passage, question, errors, setBudget, isSecondAttempt) }],
+  }, { signal });
   const text = extractText(response);
   logUsage('ReadingQuestionRepair', READING_MODEL, response);
   if (response.stop_reason === 'max_tokens') {
@@ -2477,13 +2546,15 @@ async function generateReadingQuestionRepair(
 // 初回生成自体が長引くケース（実測150〜260秒）ではREADING_RETRY_TIME_BUDGET_MSの予算切れで
 // 1回もリトライされず生成失敗になっていた（設問1問分の軽微な問題でも全体が失敗する）。
 // 出力を1問分に絞ることでレイテンシを数秒程度に抑え、予算切れによる未リトライを防ぐ。
-// vocabのretryVocabQuestionと同じ考え方で最大2回まで再試行し、それでも直らなければ
-// 直近の再生成結果を採用する（無修正の下書きより改善している可能性が高いため）。
+// 修正のたびに指摘が実際に直ったかを確かめ、直っていなければ前回の修正結果を土台にもう1回だけ修正する（合計2回まで）。
+// v5.19: 直りきらない場合はエラーが最も少ない版を採用し、元の下書きより悪い候補や構造の壊れた候補では置き換えない
+// （質の問題は残っていても配信するようになったため、修正で設問を悪くしないようにする）。
 async function repairReadingQuestions(
   passage: string,
   format: ReadingFormat,
   questions: ReadingQuestion[],
   errorsByNumber: Map<number, string[]>,
+  deadlineAt: number,
   stats?: ReadingGenerationStats
 ): Promise<ReadingQuestion[]> {
   const updated = [...questions];
@@ -2492,43 +2563,59 @@ async function repairReadingQuestions(
     const original = questions[idx];
     if (!original) return;
 
+    let base = original;
     let lastErrors = initialErrors;
-    let lastCandidate: ReadingQuestion | null = null;
+    // 構造が壊れた下書きは残せないため、どの候補でも置き換える
+    let bestErrorCount = checkReadingQuestionStructure(original, num).length > 0 ? Infinity : initialErrors.length;
     // v5.17: 修正のきっかけになったエラーを残す（どの設問がなぜ修正されたかを後から追えるように）
     console.log(`[Reading] question ${num} repair reasons:`, initialErrors);
-    stats?.repairs.push({ question: num, reasons: initialErrors.map(e => e.slice(0, 200)) });
+    const repairRecord: ReadingGenerationStats['repairs'][number] = {
+      question: num, reasons: initialErrors.map(e => e.slice(0, 200)), attempts: 0, resolved: false,
+    };
+    stats?.repairs.push(repairRecord);
     const setBudget = describeSetBudgetForRepair(format, questions, idx);
     for (let attempt = 1; attempt <= 2; attempt++) {
+      const remainingMs = deadlineAt - Date.now();
+      if (remainingMs <= 0) {
+        console.warn(`[Reading] question ${num}: 打ち切り時刻を過ぎたため修正 ${attempt}/2 を行わない`);
+        break;
+      }
       const retryStart = Date.now();
+      repairRecord.attempts = attempt;
       try {
-        const repaired = await generateReadingQuestionRepair(passage, format, original, lastErrors, setBudget);
+        const repaired = await generateReadingQuestionRepair(passage, format, base, lastErrors, setBudget, attempt === 2, AbortSignal.timeout(remainingMs));
         console.log(`[Timing] reading question ${num} repair attempt ${attempt}/2: ${Date.now() - retryStart}ms`);
         const candidate: ReadingQuestion = { ...repaired, number: original.number };
+        const structureErrors = checkReadingQuestionStructure(candidate, num);
+        if (structureErrors.length > 0) {
+          console.warn(`[Reading] question ${num} repair attempt ${attempt}/2 returned a broken question:`, structureErrors);
+          continue;
+        }
         const trial = questions.map((q, i) => (i === idx ? candidate : q));
         const remaining = collectReadingQuestionScopedErrors(passage, trial, format)
           .filter(e => e.startsWith(`読解(${num})`));
-        lastCandidate = candidate;
         // v5.17: 修正で書き換わった選択肢を記録する（誤答まで書き換わったかを後から確認できるように）
-        const changedKeys = CHOICE_KEYS.filter(k => candidate.choices?.[k] !== original.choices[k]);
+        const changedKeys = CHOICE_KEYS.filter(k => candidate.choices[k] !== original.choices?.[k]);
         console.log(`[Reading] question ${num} repair attempt ${attempt}/2 changed: choices=[${changedKeys.join(',')}] answer=${candidate.answer === original.answer ? 'same' : `${original.answer}->${candidate.answer}`} explanation=${candidate.explanation === original.explanation ? 'same' : 'changed'}`);
-        const repairRecord = stats?.repairs.find(r => r.question === num);
-        if (repairRecord) repairRecord.changedChoices = changedKeys;
-        if (remaining.length === 0) {
+        repairRecord.changedChoices = changedKeys;
+        if (remaining.length < bestErrorCount) {
           updated[idx] = candidate;
+          bestErrorCount = remaining.length;
+        }
+        if (remaining.length === 0) {
+          repairRecord.resolved = true;
+          delete repairRecord.unresolved;
           return;
         }
         console.warn(`[Reading] question ${num} repair attempt ${attempt}/2 still has issues:`, remaining);
+        repairRecord.unresolved = remaining.map(e => e.slice(0, 200));
+        base = candidate;
         lastErrors = remaining;
       } catch (e) {
         console.warn(`[Reading] question ${num} repair attempt ${attempt}/2 failed:`, e);
       }
     }
-    if (lastCandidate) {
-      console.warn(`[Reading] question ${num}: 2回のリトライ後も未解決。直近の再生成結果を採用:`, lastErrors);
-      updated[idx] = lastCandidate;
-    } else {
-      console.warn(`[Reading] question ${num}: repair failed entirely（有効な候補なし）。元の下書きを維持`);
-    }
+    console.warn(`[Reading] question ${num}: 2回の修正後も未解決。エラーが最も少ない版を採用:`, lastErrors);
   }));
   return updated;
 }
@@ -2546,8 +2633,9 @@ export interface GenerationTimings {
 export interface ReadingGenerationStats {
   calls: { kind: 'initial' | 'retry'; outputTokens: number | null; stopReason: string | null; ms: number }[];
   repairedQuestionCount: number; // 設問単位の軽量修正にかけた設問数
-  // 修正にかけた設問ごとの、きっかけになったエラー（各200字まで）と、最後の修正で書き換わった選択肢の記号
-  repairs: { question: number; reasons: string[]; changedChoices?: string[] }[];
+  // 修正にかけた設問ごとの、きっかけになったエラー（各200字まで）と、最後の修正で書き換わった選択肢の記号。
+  // v5.19: 修正の回数（最大2）、指摘がすべて直ったか、直らなかった場合の最後の指摘
+  repairs: { question: number; reasons: string[]; changedChoices?: string[]; attempts: number; resolved: boolean; unresolved?: string[] }[];
   retryCount: number;            // 本文全体の再生成の回数
   // 内容一致のみ: 控えめな表現が正解・誤答に出てくる回数（1セット合計）。正解に1回以上・誤答に0回ならwarn
   hedges?: { correct: number; wrong: number; warn: boolean };
@@ -2557,6 +2645,19 @@ export interface ReadingGenerationStats {
   // 読解の既存の警告（正解が単独最長・選択肢の語数・絶対語・本文語数・冠詞・簡体字・解説の字数）。
   // 選択肢の記号を含むもの（選択肢の語数）はシャッフル前の記号
   legacyWarnings: string[];
+  // v5.19: 最後に確認した時点のハードエラー。失敗・タイムアウトしたときの原因の記録に使う
+  hardErrors?: ReadingHardErrors;
+  // v5.19: 修正・作り直しの後も残ったが、質の問題なので配信した項目
+  qualityWarnings: string[];
+  // v5.19: 読解本文の語数。初回生成の時点と、修正・作り直しが終わった時点
+  passageWordCountInitial?: number;
+  passageWordCountFinal?: number;
+}
+
+// v5.19: 読解のハードエラー。structureが残れば生成を失敗させ、qualityだけなら警告を付けて配信する
+export interface ReadingHardErrors {
+  structure: string[];
+  quality: string[];
 }
 
 export async function generateQuestions(
@@ -2578,7 +2679,7 @@ export async function generateQuestions(
   // ===== Step 1: 語彙・読解を並列で独立生成（v5.1: 記事に依存しない語彙は別呼び出しにして
   // タイムアウトリスクを下げつつ、互いに独立なので並列実行でレイテンシも短縮する） =====
   const genStart = Date.now();
-  const readingStats: ReadingGenerationStats = { calls: [], repairedQuestionCount: 0, repairs: [], retryCount: 0, legacyWarnings: [] };
+  const readingStats: ReadingGenerationStats = { calls: [], repairedQuestionCount: 0, repairs: [], retryCount: 0, legacyWarnings: [], qualityWarnings: [] };
   if (timings) timings.reading = readingStats;
   const [vocabDraft, readingDraft] = await Promise.all([
     generateVocabOnly(wordSet.groups, undefined, excludedWords).then(r => {
@@ -2590,6 +2691,7 @@ export async function generateQuestions(
     generateReadingOnly(trimmedArticle, format, undefined, readingStats).then(r => {
       const ms = Date.now() - genStart;
       if (timings) timings.readingInitialMs = ms;
+      if (typeof r.readingPassage === 'string') readingStats.passageWordCountInitial = countWords(r.readingPassage);
       console.log(`[Timing] reading: ${ms}ms`);
       return r;
     }),
@@ -2618,36 +2720,50 @@ export async function generateQuestions(
     console.warn('[Vocab] post-retry validation issues (continuing anyway):', finalVocabValidation.errors);
   }
 
-  // ===== Step 3: 読解選択肢の語数・長さ癖・極端語・誤答精度チェック（内容一致形式のみ）＋タイトルの機械チェック（両形式） =====
-  // 35語超過が1セット3件以上、誤答精度チェック（v5.5）、またはタイトルチェック（v5.7）でエラーがある場合、読解を再生成する。
-  // それ未満・それ以外は警告のみ。
+  // ===== Step 3: 読解のハードエラーの確認と修正 =====
   // v5.12: エラーの大半は設問1問分に閉じた原因（正解選択肢の言い換え不足・解説の字数超過等）のため、
-  // まず該当設問だけを直す軽量リトライ（repairReadingQuestions）を試す。本文全体（32000トークン）の
-  // 再生成は、それでも残ったタイトル・本文語数などグローバルなエラーに対してのみ、時間予算内であれば行う。
+  // まず該当設問だけを直す軽量修正（repairReadingQuestions）を試す。本文全体（32000トークン）の
+  // 再生成は、それでも残ったエラーに対してのみ、時間予算内であれば行う。
+  // v5.19: すべて終わった後に残ったハードエラーを2種類に分ける。構造の問題は生成を失敗させ、
+  // 質の問題は警告を付けて配信する（5語連続一致が1問直らないだけでその日全体を失敗させないため）。
   let finalReading = readingDraft;
   {
-    const collectHardErrors = (q: typeof finalReading) => [
-      ...checkTitleValid(q.title).errors,
-      ...collectReadingQuestionScopedErrors(q.readingPassage, q.readingQuestions, format),
-      // v5.8: 空所補充は本文語数（380〜470語）をハードエラー化し、リトライ対象に含める
-      ...(format === 'fill-in-blank' ? checkPassageWordCount(q.readingPassage, format).errors : []),
-      // 空所補充は「各段落に空所1つずつ」の配置崩れもハードエラー化し、リトライ対象に含める
-      ...(format === 'fill-in-blank' ? checkFillInBlankParagraphDistribution(q.readingPassage).errors : []),
-    ];
+    const readingDeadlineAt = genStart + READING_FINISH_DEADLINE_MS;
+    // 構造が壊れていると質のチェックが読めない項目があるため、質のチェックは構造に問題がないときだけ行う
+    const collectHardErrors = (q: typeof finalReading): ReadingHardErrors => {
+      const structure = collectReadingStructureErrors(q, format);
+      if (structure.length > 0) return { structure, quality: [] };
+      const overLengthCount = format === 'content' ? countOverMaxWordChoices(q.readingQuestions) : 0;
+      return {
+        structure,
+        quality: [
+          ...(overLengthCount >= 3
+            ? [`選択肢が35語の上限を${overLengthCount}件超過。全選択肢を20-33語に収め、35語を絶対に超えないこと。長くなる場合は従属節を削って短くする。`]
+            : []),
+          ...checkTitleValid(q.title).errors,
+          ...collectReadingQuestionScopedErrors(q.readingPassage, q.readingQuestions, format),
+          // v5.8: 空所補充は本文語数（380〜470語）もリトライ対象に含める
+          ...(format === 'fill-in-blank' ? checkPassageWordCount(q.readingPassage, format).errors : []),
+          // 空所補充は段落数と「各段落に空所1つずつ」の配置もリトライ対象に含める
+          ...(format === 'fill-in-blank' ? checkFillInBlankParagraphDistribution(q.readingPassage).errors : []),
+        ],
+      };
+    };
+    const allErrors = (e: ReadingHardErrors) => [...e.structure, ...e.quality];
 
-    const overLengthCount = format === 'content' ? countOverMaxWordChoices(finalReading.readingQuestions) : 0;
-    let distractorErrors = collectHardErrors(finalReading);
+    let hardErrors = collectHardErrors(finalReading);
+    readingStats.hardErrors = hardErrors;
 
     // v5.12: 設問番号が特定できるエラー（"読解(N): ..."）は、該当設問だけを対象にした軽量な
     // 修正リクエストで直す。本文全体の再生成より出力が小さく数秒で終わるため、初回生成が長引いた
     // ケース（後述のREADING_RETRY_TIME_BUDGET_MS判定）でも予算切れの影響を受けにくい。
-    if (distractorErrors.length > 0) {
-      const { perQuestion, global: globalErrorsBeforeRepair } = groupReadingErrorsByQuestionNumber(distractorErrors);
+    if (allErrors(hardErrors).length > 0) {
+      const { perQuestion, global: globalErrorsBeforeRepair } = groupReadingErrorsByQuestionNumber(allErrors(hardErrors));
       if (perQuestion.size > 0) {
         const repairStart = Date.now();
         readingStats.repairedQuestionCount += perQuestion.size;
         try {
-          const repairedQuestions = await repairReadingQuestions(finalReading.readingPassage, format, finalReading.readingQuestions, perQuestion, readingStats);
+          const repairedQuestions = await repairReadingQuestions(finalReading.readingPassage, format, finalReading.readingQuestions, perQuestion, readingDeadlineAt, readingStats);
           finalReading = { ...finalReading, readingQuestions: repairedQuestions };
           console.log(`[Timing] reading per-question repair (${perQuestion.size}問): ${Date.now() - repairStart}ms`);
         } catch (e) {
@@ -2658,69 +2774,56 @@ export async function generateQuestions(
         }
       }
       // 単問修正の結果を反映してハードエラーを再計算する（修正できなかった分・グローバルなエラーのみが残る）
-      distractorErrors = collectHardErrors(finalReading);
+      hardErrors = collectHardErrors(finalReading);
+      readingStats.hardErrors = hardErrors;
     }
 
     // v5.6: 読解の初回生成が長引くケース（実測262秒経験あり）で、本文全体を再生成する重いリトライを
     // 無条件に行うと route.ts側のmaxDuration(300秒)を超え、Vercelのプラットフォームタイムアウト
     // （非JSON応答）を招いてクライアントでJSON.parse失敗になる。残り時間が足りない場合、この
-    // 重いリトライ（本文全体の再生成）は行わない。
-    // ただしこれらのエラーは「壊れた問題」を意味する（例: 正解選択肢が本文と5語以上連続一致）ため、
-    // 下書きのまま配信すると質の低い問題がそのままユーザーに届いてしまう。配信は諦めてエラーを
-    // 投げ、route.ts側のcatchでキャッシュへのフォールバック（なければJSONエラー応答）に任せる。
-    // v5.12: 設問単位のエラーは上の軽量修正で解決済みのことが多く、ここに到達するのは主に
-    // タイトル・本文語数などグローバルなエラーが残った場合、または軽量修正を尽くしても
-    // なお設問側のエラーが直らなかった場合。
+    // 重いリトライ（本文全体の再生成）は行わず、この後の最終確認に進む。
     const elapsedSinceGenStart = Date.now() - genStart;
-    if ((overLengthCount >= 3 || distractorErrors.length > 0) && elapsedSinceGenStart >= READING_RETRY_TIME_BUDGET_MS) {
-      const reasons = [
-        ...(overLengthCount >= 3 ? [`選択肢が35語の上限を${overLengthCount}件超過`] : []),
-        ...distractorErrors,
-      ];
-      console.error(`[Reading] リトライ対象のエラーが残っているが、経過時間(${elapsedSinceGenStart}ms)が予算(${READING_RETRY_TIME_BUDGET_MS}ms)を超えているため本文全体の再生成は断念。壊れた問題を配信しないよう生成を失敗させる:`, reasons);
-      throw new Error(`Reading generation has unresolved quality errors and exceeded the retry time budget: ${reasons.join(' / ')}`);
-    } else if (overLengthCount >= 3 || distractorErrors.length > 0) {
-      const retryReasons = [
-        ...(overLengthCount >= 3
-          ? [`前回の生成では選択肢が35語の上限を${overLengthCount}件超過した。全選択肢を20-33語に収め、35語を絶対に超えないこと。長くなる場合は従属節を削って短くする。`]
-          : []),
-        ...distractorErrors,
-      ];
+    if (allErrors(hardErrors).length > 0 && elapsedSinceGenStart >= READING_RETRY_TIME_BUDGET_MS) {
+      const message = `読解: 経過時間(${elapsedSinceGenStart}ms)が予算(${READING_RETRY_TIME_BUDGET_MS}ms)を超えたため本文全体の再生成を行わなかった`;
+      console.warn(`[Reading] ${message}:`, allErrors(hardErrors));
+      readingStats.legacyWarnings.push(message);
+    } else if (allErrors(hardErrors).length > 0) {
+      const retryReasons = allErrors(hardErrors);
       console.warn('[Reading] リトライ対象のエラーを検出（読解本文全体を再生成）:', retryReasons);
       const retryStart = Date.now();
       try {
         readingStats.retryCount++;
-        const retried = await generateReadingOnly(trimmedArticle, format, retryReasons, readingStats);
+        const retried = await generateReadingOnly(
+          trimmedArticle, format, retryReasons, readingStats, AbortSignal.timeout(Math.max(1, readingDeadlineAt - retryStart))
+        );
         console.log(`[Timing] reading retry: ${Date.now() - retryStart}ms`);
-        const retryOverLengthCount = format === 'content' ? countOverMaxWordChoices(retried.readingQuestions) : 0;
-        const retryDistractorErrors = collectHardErrors(retried);
-        const beforeTotal = overLengthCount + distractorErrors.length;
-        const afterTotal = retryOverLengthCount + retryDistractorErrors.length;
-        if (afterTotal < beforeTotal) {
+        const retriedErrors = collectHardErrors(retried);
+        // 構造の問題が少ない方を優先し、同数なら質の問題が少ない方を採用する
+        const improved = retriedErrors.structure.length !== hardErrors.structure.length
+          ? retriedErrors.structure.length < hardErrors.structure.length
+          : retriedErrors.quality.length < hardErrors.quality.length;
+        if (improved) {
           finalReading = retried;
         } else {
-          console.warn(`[Reading] retry did not improve (${afterTotal} vs ${beforeTotal} before), keeping current draft`);
+          console.warn(`[Reading] retry did not improve (${allErrors(retriedErrors).length} vs ${allErrors(hardErrors).length} before), keeping current draft`);
         }
       } catch (e) {
         console.warn('[Reading] retry failed, keeping current draft:', e);
+        readingStats.legacyWarnings.push(`読解: 本文全体の再生成が失敗または打ち切りになり、手元の下書きを使った（${String(e).slice(0, 150)}）`);
       }
     }
 
-    // v5.12: 上の分岐（本文全体の再生成が「改善したが完全には解消しなかった」場合や、再生成自体が
-    // 失敗した場合）を通っても、finalReadingにハードエラーが残ったまま警告ログのみでこのブロックを
-    // 抜けてしまう抜け穴があった（v5.5から存在。afterTotal<beforeTotalなら改善量に関わらず即採用、
-    // afterTotal>=beforeTotalでもthrowせず現状維持していたため）。ここで最終確認し、
-    // 全てのリトライ手段を尽くしてもなおハードエラーが残っていれば必ず生成を失敗させる
-    // （壊れた問題を「たまたま改善したから」という理由で配信しないため）。
-    const finalOverLengthCount = format === 'content' ? countOverMaxWordChoices(finalReading.readingQuestions) : 0;
-    const finalHardErrors = collectHardErrors(finalReading);
-    if (finalOverLengthCount >= 3 || finalHardErrors.length > 0) {
-      const finalReasons = [
-        ...(finalOverLengthCount >= 3 ? [`選択肢が35語の上限を${finalOverLengthCount}件超過`] : []),
-        ...finalHardErrors,
-      ];
-      console.error('[Reading] 設問単位の軽量修正・本文全体の再生成を尽くしてもなおハードエラーが残っているため、壊れた問題を配信しないよう生成を失敗させる:', finalReasons);
-      throw new Error(`Reading generation has unresolved quality errors after all retry attempts: ${finalReasons.join(' / ')}`);
+    // v5.12: 全ての手段を尽くした後の最終確認。v5.19: 構造の問題だけを失敗にし、質の問題は記録して配信する
+    hardErrors = collectHardErrors(finalReading);
+    readingStats.hardErrors = hardErrors;
+    if (typeof finalReading.readingPassage === 'string') readingStats.passageWordCountFinal = countWords(finalReading.readingPassage);
+    if (hardErrors.structure.length > 0) {
+      console.error('[Reading] 修正・作り直しの後も構造の問題が残っているため生成を失敗させる:', hardErrors.structure);
+      throw new Error(`Reading generation has unresolved structural errors after all retry attempts: ${hardErrors.structure.join(' / ')}`);
+    }
+    if (hardErrors.quality.length > 0) {
+      console.warn('[Reading] 修正・作り直しの後も質の問題が残っているが、警告を付けて配信する:', hardErrors.quality);
+      readingStats.qualityWarnings.push(...hardErrors.quality);
     }
 
     if (format === 'content') {

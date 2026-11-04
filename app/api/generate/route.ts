@@ -58,6 +58,11 @@ interface GenerationLogEntry {
   forceRefresh: boolean;
   trigger: GenerationTrigger;
   note?: string;
+  // v5.19: 失敗・タイムアウトのときだけ入る。remainingHardErrorsは最後に確認した時点のハードエラーで、
+  // 先頭に「構造: 」「質: 」を付ける（チェックまで進まなかった場合は空）
+  errorMessage?: string;
+  stage?: string;
+  remainingHardErrors?: string[];
   generationElapsedMs: number;
   readingInitialMs: number | null;
   // 読解の最初の呼び出し（初回生成）の値。呼び出しが終わらなかった場合はnull
@@ -65,7 +70,7 @@ interface GenerationLogEntry {
   readingStopReason: string | null;
   readingRepairedQuestionCount: number;
   // 修正にかけた設問ごとの、きっかけになったエラー
-  readingRepairs: { question: number; reasons: string[]; changedChoices?: string[] }[];
+  readingRepairs: { question: number; reasons: string[]; changedChoices?: string[]; attempts: number; resolved: boolean; unresolved?: string[] }[];
   readingRetryCount: number;
   // 内容一致のみ: 控えめな表現が正解・誤答に出てくる回数（1セット合計）と警告の有無。空所補充・未完了はnull
   readingHedges: { correct: number; wrong: number; warn: boolean } | null;
@@ -75,6 +80,11 @@ interface GenerationLogEntry {
   readingCheckWarnings: string[] | null;
   // 読解の既存の警告（正解が単独最長・選択肢の語数・本文語数など）
   readingLegacyWarnings: string[];
+  // v5.19: 修正・作り直しの後も残ったが、質の問題なので配信したハードエラー
+  readingQualityWarnings: string[];
+  // v5.19: 読解本文の語数。初回生成の時点と、修正・作り直しが終わった時点（そこまで進まなかった場合はnull）
+  readingPassageWordCountInitial: number | null;
+  readingPassageWordCountFinal: number | null;
   // 初回・本文全体の再生成それぞれの呼び出し
   readingCalls: { kind: 'initial' | 'retry'; outputTokens: number | null; stopReason: string | null; ms: number }[];
 }
@@ -348,10 +358,12 @@ async function appendGenerationLog(dateKey: string, entry: GenerationLogEntry) {
 
 function buildGenerationLogEntry(
   dateKey: string, format: string, result: GenerationLogEntry['result'], forceRefresh: boolean,
-  trigger: GenerationTrigger, generationElapsedMs: number, timings: GenerationTimings, note?: string
+  trigger: GenerationTrigger, generationElapsedMs: number, timings: GenerationTimings, note?: string,
+  failure?: { errorMessage: string; stage: string }
 ): GenerationLogEntry {
   const calls = timings.reading?.calls ?? [];
   const initial = calls.find(c => c.kind === 'initial');
+  const hardErrors = timings.reading?.hardErrors;
   return {
     at: new Date().toISOString(),
     date: dateKey,
@@ -360,6 +372,13 @@ function buildGenerationLogEntry(
     forceRefresh,
     trigger,
     ...(note ? { note } : {}),
+    ...(failure ? {
+      ...failure,
+      remainingHardErrors: [
+        ...(hardErrors?.structure ?? []).map(e => `構造: ${e}`),
+        ...(hardErrors?.quality ?? []).map(e => `質: ${e}`),
+      ],
+    } : {}),
     generationElapsedMs,
     readingInitialMs: timings.readingInitialMs ?? null,
     readingOutputTokens: initial?.outputTokens ?? null,
@@ -371,6 +390,9 @@ function buildGenerationLogEntry(
     readingChecks: timings.reading?.checks ?? null,
     readingCheckWarnings: timings.reading?.checkWarnings ?? null,
     readingLegacyWarnings: timings.reading?.legacyWarnings ?? [],
+    readingQualityWarnings: timings.reading?.qualityWarnings ?? [],
+    readingPassageWordCountInitial: timings.reading?.passageWordCountInitial ?? null,
+    readingPassageWordCountFinal: timings.reading?.passageWordCountFinal ?? null,
     readingCalls: calls,
   };
 }
@@ -519,7 +541,10 @@ async function generateAndRespond(
       ? '生成開始前（記事取得・準備）'
       : [
           timings.vocabInitialMs === undefined ? `語彙初回生成が未完了(>${generationElapsedMs}ms)` : null,
-          timings.readingInitialMs === undefined ? `読解初回生成が未完了(>${generationElapsedMs}ms)` : null,
+          // v5.19: 応答は返ったが解析できなかった場合は「未完了」と区別する
+          timings.readingInitialMs === undefined
+            ? (timings.reading?.calls.some(c => c.kind === 'initial') ? '読解初回生成の応答を解析できなかった' : `読解初回生成が未完了(>${generationElapsedMs}ms)`)
+            : null,
         ].filter(Boolean).join(' / ') || '初回生成後の検証・リトライ中';
     console.error('[generate] Fatal error:', String(e));
     console.error(
@@ -540,9 +565,10 @@ async function generateAndRespond(
       vocabInitialMs: timings.vocabInitialMs ?? null,
       readingInitialMs: timings.readingInitialMs ?? null,
     });
-    if (generationStart !== null) {
-      await appendGenerationLog(todayKey, buildGenerationLogEntry(todayKey, format, isTimeout ? 'timeout' : 'error', forceRefresh, trigger, generationElapsedMs, timings));
-    }
+    await appendGenerationLog(todayKey, buildGenerationLogEntry(
+      todayKey, format, isTimeout ? 'timeout' : 'error', forceRefresh, trigger, generationElapsedMs, timings, undefined,
+      { errorMessage: String(e).slice(0, 500), stage }
+    ));
 
     // 生成失敗時は当日分のキャッシュがあればそれを返す
     // （forceRefreshでの再生成失敗時、上書き前の当日分が残っているケース）
