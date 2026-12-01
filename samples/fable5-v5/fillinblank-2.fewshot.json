@@ -73,13 +73,13 @@
       "number": 1,
       "question": "Which phrase best completes blank (1)?",
       "choices": {
-        "A": "send more patients directly to their GP",
+        "A": "shorten the wait for pharmacy consultations",
         "B": "remove the need for human clinical judgement",
         "C": "gather users' information for future research",
         "D": "ensure scarce clinical resources reach those in need"
       },
       "answer": "D",
-      "explanation": "【正解】症状に応じて薬局から救急まで振り分けるという前の文と、軽症が予約を埋め重症者が待たされているという後の文を合わせると、限られた医療資源を必要な人に回すことが目的だと分かる。【1: より多くの患者をかかりつけ医に直接送る】【2: 人間による臨床判断を不要にする】【3: 将来の研究のために利用者の情報を集める】【4: 乏しい医療資源が必要な人に届くようにする】",
+      "explanation": "【正解】症状に応じて薬局から救急まで振り分けるという前の文と、軽症が予約を埋め重症者が待たされているという後の文を合わせると、限られた医療資源を必要な人に回すことが目的だと分かる。【1: 薬局での相談の待ち時間を短くする】【2: 人間による臨床判断を不要にする】【3: 将来の研究のために利用者の情報を集める】【4: 乏しい医療資源が必要な人に届くようにする】",
       "blankType": "content",
       "evidenceSentences": [
         2,

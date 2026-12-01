@@ -175,10 +175,9 @@ const CONTENT_FEWSHOT_BLOCK = `
 - 誤答の型の配分と、本文に実在する要素を使った誤答の作り方（主語すり替え・因果逆転・別段落の混入・前半だけ正しい誤答）
 - 「極端化」型の誤答がセット全体で1つ（Q3-Aの"exclusively"）、「is what ... compelled」型が1つ（Q2-A）に抑えられ、Q2-Dのように「前半は正しく後半が誤り（別段落の内容を混ぜる）」誤答を使っていること
 - 控えめな表現（may/can/tends to/suggests）が誤答にも使われ、表現のトーンで正解が分からないこと
-- 選択肢の語数バランス
+- 選択肢の語数バランス（v5.21: 4問とも、正解が4択の中で一番長くも一番短くもない）
 
 模倣してはいけない点:
-- この見本では一部の問題で正解選択肢が4択中最長になっているが、これは欠陥である。正解が単独最長にならないよう、誤答のうち1つ以上は正解と同等以上の長さにすること
 - 語彙問題の単語・例文シナリオ（単語はWordBankから毎回指定されるものを使う。この見本のvigil/dispel等の単語・シチュエーションを再現しない）
 - 記事の話題（この見本はFIFA/スポーツ統治の話題だが、実際の記事内容に基づいて書くこと）
 
@@ -191,6 +190,7 @@ const FILL_IN_BLANK_FEWSHOT_BLOCK = `
 - 空所(3)が discourse 型の consequence（需要の記録の偏りが予算配分にどう響くかという、その結果を問う）で、(1)(2)は content 型であること。実際に使う discourse の種類は、記事に合わせて選ぶこと
 - どの正解も空所の隣の1文だけでは決まらず、2文以上を合わせて一段抽象化しないと選べないこと（evidenceSentences が2文ずつ）
 - 誤答が型1「本文の語を使うが支持されない主張」/型2「後の文・段落と矛盾する主張」/型3「文と文の関係の取り違え」で作られ、「本文と真逆」は1つ（(3)の"reduce the funding that well-connected areas receive"）、「話題と無関係」は0であること。各誤答の型を distractorTypes に正直に記録していること
+- v5.21: 真逆の1つを除く誤答8つが、本文と同じ向きの内容であること。例: (1)は目的を問う空所で、本文の向きは「限られた医療資源の負担を軽くする」。誤答の"shorten the wait for pharmacy consultations"も同じく負担を軽くする話だが、混雑しているのは薬局ではなくかかりつけ医なので対象がずれている。(3)は「需要の記録の偏りが悪い結果を生む」向きで、誤答の"raise the cost of running the app""end telephone access for elderly patients"も悪い結果だが、本文に根拠がないか後の文と矛盾する。良い話か悪い話かを見るだけでは消去できない
 - discourse型の(3)の正解（インターネットに縁の薄い人から資金が離れていく）が、本文のどの1文にも明示されていないこと
 - 選択肢の語数バランス（±2語以内）
 - パッセージの論説構成の質（構成パターン自体は記事内容に応じて変えること）
@@ -626,7 +626,13 @@ const FIB_CHOICE_RULES_BLOCK = `
      * 型1「本文の語を使うが、本文が支持していない主張」: 本文に出てくる語句を使い、もっともらしいが本文のどこにも根拠がない内容にする
      * 型2「後の文・段落と矛盾する主張」: 空所の周辺だけ読むと入りそうだが、空所より後の文や段落まで読むと否定される内容にする
      * 型3「文と文の関係の取り違え」: 前後の文の論理関係を取り違えたもの（対比なのに「同様に」の内容、譲歩部分を主張と取り違えた内容、"rather than" で否定された側を採用した内容など）
-   - **セット全体の上限**: 「本文と真逆」の誤答（本文の流れをそのまま反転しただけのもの）は1セット（3問・誤答9つ）で最大1つ。「話題と無関係」の誤答も1セットで最大1つ。これ以外の誤答はすべて型1〜3で作る。
+   - **誤答は本文と同じ向きで作る（v5.21）**: 各設問の誤答3つのうち2つ以上は、本文と同じ向き（肯定か否定か、増加か減少か、良い話か悪い話か、賛成か反対か）の内容にする。そのうえで、次のどれかの理由で誤りにする:
+     * 本文に根拠がない（同じ向きだが、本文のどこにも書かれていない内容）
+     * 対象がずれている（同じ向きの変化や評価だが、本文が述べているのとは別の人・物・場所・時期についての内容）
+     * 文と文の関係を取り違えている（同じ向きだが、原因と結果、対比、譲歩などの関係を読み違えた内容）
+     例: 本文が「規制の強化で小規模な業者が市場から退いた」向きなら、❌「規制は小規模な業者を守った」（逆向きなので文の向きだけで消去できる）、✅「規制で大手の業者も撤退した」（同じ向きだが対象がずれている）、✅「業者の撤退が規制の強化を招いた」（同じ向きだが因果を取り違えている）
+   - **セット全体の上限**: 「本文と真逆」の誤答（本文と逆向きの内容。本文の流れを反転しただけのものを含む）は1セット（3問・誤答9つ）で最大1つ。「話題と無関係」の誤答も1セットで最大1つ。これ以外の誤答はすべて、上の同じ向きの作り方で型1〜3として作る。
+   - **向きの自己確認（v5.21）**: 誤答を書いたら1つずつ「この誤答は、文の向き（良い話か悪い話か）を見るだけで消去できないか」を確かめる。消去できる誤答は「本文と真逆」に数え、セットで2つ目以降なら同じ向きの内容に書き直す。distractorTypes でも "opposite" と分類する（"unsupported" などと偽らない）。
    - **No obviously wrong choices**: every choice must feel plausible to someone who read the paragraph once.
    - **代名詞の指す先を一つに特定できるようにする（v5.17）**: 選択肢の中の代名詞（it / they / this / that / its 等）は、指す先がその選択肢の中で一つに決まるようにする。指す先が2つ以上考えられる場合は名詞で書き直す（例: "rather than causing it outright" の it が「猛暑」か「基準線」か決まらない）。
    - **誤答も英文として自然で一貫していること（v5.17）**: 誤答だからといって文法・論理の破綻した英文にしない（例: "…is indeed driven by X, so temperatures are nevertheless expected to…" のように矛盾する接続語を並べない）。誤りは内容のずれだけで作り、英文の不自然さで見分けられるようにしない。また同じ意味の極端な語を重ねない（"alone is solely responsible" など）。
@@ -642,7 +648,8 @@ const FIB_INTERNAL_FIELDS_BLOCK = `
 
 const CONTENT_CHOICE_RULES_BLOCK = `
    - Each question has 4 choices that are COMPLETE SENTENCES, **20-33 words each — 35 words is a HARD CEILING that must never be exceeded, and 15 words is a hard floor**. Count your words before finalizing each choice; if a choice runs long, cut a subordinate clause rather than let it exceed 35.
-   - **No length bias**: the correct choice must NOT be the single longest of the 4 by itself. At least one wrong choice must be the same length as or longer than the correct choice — otherwise a test-taker could answer correctly just by picking the longest option without reading.
+   - **No length bias（v5.21）**: 正解の選択肢は、4択の中で一番長くも一番短くもならないようにする。誤答のうち少なくとも1つは正解より長く、少なくとも1つは正解より短くする（語数で数える）。長さだけで正解を選べないようにするため。
+   - **正解を詳しく書くなら誤答も同じだけ詳しく（v5.21）**: 正解に条件・理由・範囲などの情報を足して詳しく書きたい場合は、誤答にも同じくらいの情報量（節の数、具体的な要素の数）を持たせる。正解だけが情報の多い文にならないようにする。
    - **Uniform construction**: keep all 4 choices similar in length and grammatical structure (e.g., don't make only the correct choice a complex sentence with subordinate clauses while the others are simple) — only the content should differ, not the shape.
 
    **CRITICAL RULES FOR CORRECT ANSWERS:**
@@ -768,7 +775,7 @@ function buildReadingOnlyStaticInstructions(format: ReadingFormat): string {
    - **隣の文と同じ内容語を使わない**: 正解には、空所を含む文とその直前・直後の文に出てくる内容語（名詞・動詞・形容詞。語形変化を含む）を使わない。"rather than" などの構文も隣の文から写さない。
 
 ${FIB_CHOICE_RULES_BLOCK}${FIB_INTERNAL_FIELDS_BLOCK}${READING_EXPLANATION_FORMAT_BLOCK}
-   **SELF-CHECK（穴埋め・19項目）:**
+   **SELF-CHECK（穴埋め・21項目）:**
    - [ ] 各段落に空欄が1つずつある（計3つ）
    - [ ] 選択肢の語数が±2語以内
    - [ ] 正解以外の選択肢も文法的に前後と接続可能
@@ -779,6 +786,8 @@ ${FIB_CHOICE_RULES_BLOCK}${FIB_INTERNAL_FIELDS_BLOCK}${READING_EXPLANATION_FORMA
    - [ ] どの正解も、空所の直前・直後の1文だけでは選べない（2文以上を合わせるか一段抽象化しないと選べない）
    - [ ] 正解に、空所を含む文と直前・直後の文の内容語を使っていない
    - [ ] 誤答が型1〜3のいずれかで作られている。「本文と真逆」は1セットで最大1つ、「話題と無関係」も最大1つ
+   - [ ] 各設問の誤答3つのうち2つ以上が本文と同じ向きの内容で、根拠がない・対象がずれている・文と文の関係を取り違えている、のどれかで誤りになっている
+   - [ ] どの誤答も、文の向き（良い話か悪い話か）を見るだけで消去できない（消去できるものは "opposite" に数え、セットで1つまで）
    - [ ] 各設問に blankType と evidenceSentences を出力し、evidenceSentences が2文以上の設問が1つ以上ある
    - [ ] discourse型の空所の正解が、本文のどの1文にも明示されていない（"In other words" 等の直後で主題文を言い換えるだけの空所ではない）
    - [ ] 各設問に distractorTypes を出力し、"opposite" と "off_topic" がそれぞれセット全体で1つ以内
@@ -824,7 +833,7 @@ ${CONTENT_CHOICE_RULES_BLOCK}${CONTENT_CHOICE_DRAFTS_BLOCK}${READING_EXPLANATION
    - [ ]「本文に根拠なし」型は1パッセージにつき2択以内に収まっており、本文と語彙的接点のない完全な捏造ではない
    - [ ] 各誤答に本文キーワードが2語以上含まれている
    - [ ] 誤答に「明らかな外れ」がない
-   - [ ] 正解選択肢が4択中で単独最長になっていない（誤答1つ以上が正解と同等以上の長さ）。4択の長さ・文法構造も揃っている
+   - [ ] 正解選択肢が4択の中で一番長くも一番短くもない（誤答の1つ以上が正解より長く、1つ以上が正解より短い）。正解だけが情報の多い文になっておらず、4択の長さ・文法構造も揃っている
    - [ ] 誤答12個に含まれる極端な語が合計2回以内、「極端化」型の誤答（語の一覧にない言い過ぎも含む）が1つ以内である
    - [ ] 「X is what caused/led/prompted Y」型の誤答が1セットで1回以内である
    - [ ] 控えめな表現（may/can/often等）が正解だけに偏っておらず、誤答にも使われている
@@ -854,13 +863,13 @@ ${CONTENT_FEWSHOT_BLOCK}`;
         "A": "strengthen its defensive function further",
         "B": "attract prey during the mating season",
         "C": "allow creatures to exchange information",
-        "D": "have little use outside the ocean"
+        "D": "help the animals navigate in total darkness"
       },
       "answer": "C",
-      "explanation": "【正解】繁殖期だけの明滅と、同種が近くにいるときの色の変化という2つの例から、防御以外に情報伝達の役割があると分かる。【1: 防御の機能をさらに強める】【2: 繁殖期に獲物を引き寄せる】【3: 生物同士が情報をやり取りできるようにする】【4: 海の外ではほとんど役に立たない】",
+      "explanation": "【正解】繁殖期だけの明滅と、同種が近くにいるときの色の変化という2つの例から、防御以外に情報伝達の役割があると分かる。【1: 防御の機能をさらに強める】【2: 繁殖期に獲物を引き寄せる】【3: 生物同士が情報をやり取りできるようにする】【4: 真っ暗な中で生物が進む方向を定める助けになる】",
       "blankType": "content",
       "evidenceSentences": [3, 4],
-      "distractorTypes": { "A": "relation_error", "B": "unsupported", "D": "contradicts_later" }
+      "distractorTypes": { "A": "relation_error", "B": "unsupported", "D": "unsupported" }
     },
     {
       "number": 2,
@@ -903,7 +912,7 @@ ${CONTENT_FEWSHOT_BLOCK}`;
       "question": "According to the passage, what did researchers discover about decision-making under conditions of abundant choice?",
       "choices": {
         "A": "Individuals who selected from a larger pool of options reported lower levels of satisfaction with their final decision than those who chose from a more restricted set of alternatives.",
-        "B": "Researchers found that people with access to more choices made objectively better decisions, even though they spent considerably more time deliberating before reaching a conclusion.",
+        "B": "Researchers found that people with access to more choices made objectively better decisions, even though they spent considerably more time and mental effort deliberating over the available options before reaching a conclusion.",
         "C": "The studies demonstrated that decision paralysis occurred only among individuals who lacked prior experience with the type of choice they were confronted with in the experiment.",
         "D": "Participants who were given extensive options ultimately learned to filter out irrelevant alternatives, leading to outcomes that were comparable to those made under limited-choice conditions."
       },
@@ -914,7 +923,7 @@ ${CONTENT_FEWSHOT_BLOCK}`;
         { "isCorrect": false, "distractorType": "MODALITY_SHIFT", "sourceSpan": "some participants may eventually adapt by filtering out irrelevant alternatives", "falseElement": "leading to outcomes that were comparable" }
       ],
       "answer": "A",
-      "explanation": "【正解】選択肢が多いほど決定への満足度が下がるという本文の指摘に対応する。【1: 選択肢が多い群から選んだ人は、選択肢が少ない群より最終決定への満足度が低かった】【2: 選択肢が多い人ほど客観的に良い決定をしたが、熟考にかなり時間がかかった】【3: 決定麻痺は、その種の選択の経験がない人にのみ生じた】【4: 多くの選択肢を与えられた参加者は無関係な選択肢を除外する術を身につけ、選択肢が少ない場合と同程度の結果に至った】"
+      "explanation": "【正解】選択肢が多いほど決定への満足度が下がるという本文の指摘に対応する。【1: 選択肢が多い群から選んだ人は、選択肢が少ない群より最終決定への満足度が低かった】【2: 選択肢が多い人ほど客観的に良い決定をしたが、選択肢の検討にかなりの時間と労力を費やした】【3: 決定麻痺は、その種の選択の経験がない人にのみ生じた】【4: 多くの選択肢を与えられた参加者は無関係な選択肢を除外する術を身につけ、選択肢が少ない場合と同程度の結果に至った】"
     }
   ]`;
 
